@@ -1,0 +1,33 @@
+5 10
+4:40,3:30,2:20,1:10,base
+3 true
+940 4 43 3
+36 1 36 37 [20]
+3 1  2 [] | 1265[]
+3 11 1103
+,z
+caught 9 tAlsoNeverSet
+11 3
+a,b c,d
+2 changed one
+changed three
+caught 155
+caught 244
+caught 397
+42
+abc abc! ?abc! abcabc!- <abcabc!-+
+45 46 2
+10
+unquotedLiteral true
+x
+notDeclared 11
+frames! frames!
+
+[] true
+3 true
+3(a)(2)(c d){showParams("a","2","c d")} 0{showParams()}
+465 465
+viaMessage 7 14
+viaMessage 8 16
+viaMessage 9 18
+10 11

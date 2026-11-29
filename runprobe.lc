@@ -1,0 +1,21 @@
+<?lc
+runIt
+
+-- Load the script-only stack named by the HXT_PROBE environment variable and
+-- call the handler named by HXT_HANDLER in it (runProbe unless told
+-- otherwise). What the handler puts goes to standard output.
+command runIt
+   local tPath, tStack, tHandler, tErr
+   put $HXT_PROBE into tPath
+   replace "\" with "/" in tPath
+   put $HXT_HANDLER into tHandler
+   if tHandler is empty then put "runProbe" into tHandler
+   try
+      put the long id of stack tPath into tStack
+      dispatch tHandler to tStack
+      if it is not "handled" then put "UNCAUGHT: no handler" && tHandler && "in" && tPath & return
+   catch tErr
+      put "UNCAUGHT:" && tErr & return
+   end try
+end runIt
+?>

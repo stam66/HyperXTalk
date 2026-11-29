@@ -1,0 +1,47 @@
+<?lc
+compareIt
+
+-- Compare two benchmark output files (HXT_BEFORE and HXT_AFTER), each holding
+-- one or more runs of the suite: the best time per benchmark in each, the
+-- speed-up, and the geometric mean of the speed-ups.
+command compareIt
+   local tBefore, tAfter, tOrder, tName, tLogSum, tCount, tSpeed
+   put bestTimes($HXT_BEFORE, tOrder) into tBefore
+   put bestTimes($HXT_AFTER, tOrder) into tAfter
+   put format("%-20s %10s %10s %8s", "benchmark", "before", "after", "speedup") & return
+   put 0 into tLogSum
+   put 0 into tCount
+   repeat for each line tName in tOrder
+      if tBefore[tName] is empty or tAfter[tName] is empty or tAfter[tName] = 0 or tBefore[tName] = 0 then
+         put format("%-20s %10s %10s %8s", tName, tBefore[tName], tAfter[tName], "-") & return
+         next repeat
+      end if
+      put tBefore[tName] / tAfter[tName] into tSpeed
+      add ln(tSpeed) to tLogSum
+      add 1 to tCount
+      put format("%-20s %10.1f %10.1f %7.2fx", tName, tBefore[tName], tAfter[tName], tSpeed) & return
+   end repeat
+   if tCount > 0 then put format("%-20s %10s %10s %7.2fx", "geometric mean", "", "", exp(tLogSum / tCount)) & return
+end compareIt
+
+function bestTimes pFile, @xOrder
+   local tText, tBest, tLine, tName, tTime
+   replace "\" with "/" in pFile
+   put url ("file:" & pFile) into tText
+   set the itemDelimiter to tab
+   repeat for each line tLine in tText
+      put item 1 of tLine into tName
+      put item 4 of tLine into tTime
+      if tName is empty or tName is "name" or tTime is not a number then next repeat
+      if tName is not among the lines of xOrder then
+         put tName & return after xOrder
+      end if
+      if tBest[tName] is empty then
+         put tTime into tBest[tName]
+      else if tTime < tBest[tName] then
+         put tTime into tBest[tName]
+      end if
+   end repeat
+   return tBest
+end bestTimes
+?>

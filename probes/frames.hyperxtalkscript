@@ -1,0 +1,260 @@
+script "framesprobe"
+
+-- Edge cases of handler frames and of whole-variable reads and writes:
+-- variables created while a handler is running, many locals and parameters,
+-- parameters by reference with array keys, missing and extra arguments,
+-- unquoted literals, script locals, globals, environment variables and "it".
+
+local sLocal, sLog
+global gFrames
+
+on startup
+   local tTop
+   try
+      runProbe
+   catch tTop
+      put "UNCAUGHT:" && tTop & cr
+   end try
+   quit
+end startup
+
+command note pText
+   put pText & cr after sLog
+end note
+
+command runProbe
+   local tA, tB, tErr, i, x, tList
+   -- variables that come into being while the handler runs
+   do "put 5 into tMadeByDo"
+   do "put tMadeByDo * 2 into tAnother"
+   do "note tMadeByDo && tAnother"
+   note doInRecursion(4)
+   note value("1 + 2") && value("sLocal is empty")
+
+   -- more locals and parameters than fit in a small block
+   note manyLocals(3)
+   note manyParams(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36)
+   note manyParams(1, 2, 3) && "|" && fewParams(1, 2, 3, 4, 5, 6)
+
+   -- parameters by reference: whole variables, array elements, nested keys
+   put 1 into tA
+   bump tA
+   bump tA
+   put 10 into tB["k"]
+   bump tB["k"]
+   put 100 into tB["x"]["y"]
+   bump tB["x"]["y"]
+   bumpTwice tB["x"]["y"]
+   bumpNested tB, "x", "y"
+   note tA && tB["k"] && tB["x"]["y"]
+   appendTo tNeverSet, "z"
+   note tNeverSet
+   try
+      bump tAlsoNeverSet
+   catch tErr
+      note "caught" && item 1 of line 1 of tErr && tAlsoNeverSet
+   end try
+   swap tA, tB["k"]
+   note tA && tB["k"]
+   appendTo tList, "a"
+   appendTo tList, "b"
+   appendTo tB["list"], "c"
+   appendTo tB["list"], "d"
+   note tList && tB["list"]
+
+   -- a parameter that is an array, by value and by reference
+   put "one" into x[1]
+   put "two" into x[2]
+   note countKeys(x) && changeCopy(x) && x[1]
+   changeInPlace x
+   note x[1] && x[3]
+
+   -- an error while evaluating an argument, and in the body
+   try
+      note add1(1 / 0)
+   catch tErr
+      note "caught" && item 1 of line 1 of tErr
+   end try
+   try
+      bump 5
+   catch tErr
+      note "caught" && item 1 of line 1 of tErr
+   end try
+   try
+      note failing(3)
+   catch tErr
+      note "caught" && item 1 of line 1 of tErr
+   end try
+   note add1(41)
+
+   -- put into, before and after: locals, script locals, globals, it, array elements
+   put "b" into x
+   put "a" before x
+   put "c" after x
+   put x into sLocal
+   put "!" after sLocal
+   put sLocal into gFrames
+   put "?" before gFrames
+   get x & sLocal
+   put "-" after it
+   put it into tB["it"]
+   put "+" after tB["it"]
+   put "<" before tB["it"]
+   note x && sLocal && gFrames && it && tB["it"]
+   put empty into x
+   put 5 after x
+   put 4 before x
+   note x && (x + 1) && the length of x
+   put 1 into x
+   add 1 to x
+   multiply x by 21
+   subtract 2 from x
+   divide x by 4
+   note x
+
+   -- unquoted literals
+   note unquotedLiteral && (unquotedLiteral is "unquotedLiteral")
+   put "x" after stillUnquoted
+   note stillUnquoted
+   note uqlParam(notDeclared)
+
+   -- environment variables and deleting variables
+   put "frames" into $HXT_FRAMES_PROBE
+   put "!" after $HXT_FRAMES_PROBE
+   note $HXT_FRAMES_PROBE && shell("echo $HXT_FRAMES_PROBE")
+   put 1 into tA
+   delete variable tA
+   note "[" & tA & "]" && (tA is empty)
+   delete variable tB["k"]
+   note the number of elements of tB && (tB["k"] is empty)
+
+   -- the params, the paramCount, param()
+   note showParams("a", 2, "c d") && showParams()
+
+   -- recursion with locals and by-reference results. Kept to 30 levels: an
+   -- unoptimised Windows build reaches the recursion limit at about 65.
+   put 0 into x
+   countDown 30, x
+   note x && sumTo(30)
+
+   -- handlers reached through send, dispatch, call and value
+   send "viaMessage 7" to me
+   dispatch "viaMessage" to me with 8
+   call "viaMessage 9" of me
+   dispatch function "add1" to me with 9
+   note the result && value("add1(10)", me)
+
+   put sLog
+end runProbe
+
+function doInRecursion n
+   local tOwn
+   put n into tOwn
+   do "put n * 10 into tLevel" & n
+   if n = 0 then return "base"
+   return tOwn & ":" & value("tLevel" & n) & "," & doInRecursion(n - 1)
+end doInRecursion
+
+function manyLocals pSeed
+   local tV1, tV2, tV3, tV4, tV5, tV6, tV7, tV8, tV9, tV10, tV11, tV12, tV13, tV14, tV15, tV16, tV17, tV18, tV19, tV20, tV21, tV22, tV23, tV24, tV25, tV26, tV27, tV28, tV29, tV30, tV31, tV32, tV33, tV34, tV35, tV36, tV37, tV38, tV39, tV40
+   local i, tSum
+   repeat with i = 1 to 40
+      do "put pSeed + i into tV" & i
+   end repeat
+   do "put 1 into tExtraOne"
+   do "put 2 into tExtraTwo"
+   repeat with i = 1 to 40
+      add value("tV" & i) to tSum
+   end repeat
+   return tSum && tV1 && tV40 && value("tExtraOne + tExtraTwo")
+end manyLocals
+
+function manyParams p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20, p21, p22, p23, p24, p25, p26, p27, p28, p29, p30, p31, p32, p33, p34, p35, p36
+   return the paramCount && p1 && p36 && (p2 + p35) && "[" & p20 & "]"
+end manyParams
+
+function fewParams pA, pB
+   return pA & pB & the paramCount & param(5) & "[" & param(9) & "]"
+end fewParams
+
+command bump @pValue
+   add 1 to pValue
+end bump
+
+command bumpTwice @pValue
+   bump pValue
+   bump pValue
+end bumpTwice
+
+command bumpNested @pArray, pKeyOne, pKeyTwo
+   add 1000 to pArray[pKeyOne][pKeyTwo]
+end bumpNested
+
+command swap @pOne, @pTwo
+   local tTemp
+   put pOne into tTemp
+   put pTwo into pOne
+   put tTemp into pTwo
+end swap
+
+command appendTo @pList, pItem
+   if pList is empty then put pItem into pList
+   else put "," & pItem after pList
+end appendTo
+
+function countKeys pArray
+   return the number of elements of pArray
+end countKeys
+
+function changeCopy pArray
+   put "changed" into pArray[1]
+   return pArray[1]
+end changeCopy
+
+command changeInPlace @pArray
+   put "changed" into pArray[1]
+   put "three" into pArray[3]
+end changeInPlace
+
+function add1 pValue
+   return pValue + 1
+end add1
+
+function failing pValue
+   local tOne, tTwo
+   put pValue into tOne
+   put "abc" into tTwo
+   return tOne + tTwo
+end failing
+
+function uqlParam pValue
+   return pValue && the length of pValue
+end uqlParam
+
+function showParams
+   local tOut, i
+   repeat with i = 1 to the paramCount
+      put "(" & param(i) & ")" after tOut
+   end repeat
+   return the paramCount & tOut & "{" & the params & "}"
+end showParams
+
+command countDown pN, @pTotal
+   local tThisLevel
+   put pN into tThisLevel
+   add tThisLevel to pTotal
+   if pN > 0 then countDown pN - 1, pTotal
+end countDown
+
+function sumTo pN
+   local tThisLevel
+   put pN into tThisLevel
+   if pN = 0 then return 0
+   return tThisLevel + sumTo(pN - 1)
+end sumTo
+
+on viaMessage pValue
+   local tTwice
+   put pValue * 2 into tTwice
+   note "viaMessage" && pValue && tTwice
+end viaMessage

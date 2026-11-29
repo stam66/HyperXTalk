@@ -1,0 +1,162 @@
+script "cmpprobe"
+on startup
+   local tTop
+   try
+      runProbe
+   catch tTop
+      put "UNCAUGHT:" && tTop & cr
+   end try
+   quit
+end startup
+
+command runProbe
+   local tOut, tVals, tCount, i, j, tL, tR, tLine, tArrA, tArrB, tErr
+   -- a mix of unboxed numbers, numeric text, non-numeric text, empties and oddities
+   put 0 into tVals[1]
+   put 1 into tVals[2]
+   put -1 into tVals[3]
+   put 0.1 + 0.2 into tVals[4]
+   put 0.3 into tVals[5]
+   put "0.3" into tVals[6]
+   put "abc" into tVals[7]
+   put "ABC" into tVals[8]
+   put empty into tVals[9]
+   put " 5 " into tVals[10]
+   put 5 into tVals[11]
+   put "5.0" into tVals[12]
+   put "0x10" into tVals[13]
+   put 16 into tVals[14]
+   put "010" into tVals[15]
+   put 10 into tVals[16]
+   put true into tVals[17]
+   put "true" into tVals[18]
+   put 1e15 into tVals[19]
+   put 1e15 + 1 into tVals[20]
+   put 1000000 into tVals[21]
+   put 1000000.0000001 into tVals[22]
+   put 1e-20 into tVals[23]
+   put 0 * -1 into tVals[24]
+   put "1e3" into tVals[25]
+   put 1000 into tVals[26]
+   put 2 ^ 53 into tVals[27]
+   put 2 ^ 53 + 1 into tVals[28]
+   put "5" & "" into tVals[29]
+   put 3 - 8 into tVals[30]
+   put "-5" into tVals[31]
+   put the length of "hello" into tVals[32]
+   put 7 / 2 into tVals[33]
+   put "3.5" into tVals[34]
+   put "inf" into tVals[35]
+   put "nan" into tVals[36]
+   put " " into tVals[37]
+   put 255 into tVals[38]
+   put "0xFF" into tVals[39]
+   put 12 div 5 into tVals[40]
+   put 12 mod 5 into tVals[41]
+   put 2 into tVals[42]
+   put 1 into tArrA["k"]
+   put 1 into tArrB["k"]
+   put 42 into tCount
+   repeat with i = 1 to tCount
+      put tVals[i] into tL
+      put empty into tLine
+      repeat with j = 1 to tCount
+         put tVals[j] into tR
+         put (tL = tR) & (tL <> tR) & (tL < tR) & (tL > tR) & (tL <= tR) & (tL >= tR) into tLine
+         put char 1 of word 1 of tLine & char 1 of word 1 of (tL <> tR) & char 1 of (tL < tR) & char 1 of (tL > tR) & char 1 of (tL <= tR) & char 1 of (tL >= tR) & space after tOut
+         -- direct against literals and expressions as well as variables
+         put char 1 of (tVals[i] = tVals[j]) & char 1 of (tL = tVals[j]) & char 1 of (tVals[i] < tR) & space after tOut
+         if tL is a number then put char 1 of (tL + 0 = tR) & char 1 of (tL * 1 < tR) & char 1 of (tR >= tL - 0) & space after tOut
+      end repeat
+      put cr after tOut
+   end repeat
+   -- literals on one side
+   repeat with i = 1 to tCount
+      put tVals[i] into tL
+      put (tL = 0) & (tL = 5) & (tL = "5") & (tL = "abc") & (tL = empty) & (tL < 1) & (tL > 1) & (tL <= 5) & (tL >= 5) & (tL <> 16) & (tL = 0x10) & (tL = 010) & (0 = tL) & (5 > tL) & ("abc" = tL) & cr after tOut
+   end repeat
+   put (tArrA = tArrB) & (tArrA = 1) & (1 = tArrA) & (tArrA < 5) & (tArrA is tArrB) & (tArrA <> tArrB) & cr after tOut
+   -- case sensitivity and convertOctals contexts
+   set the caseSensitive to true
+   put ("abc" = "ABC") & (tVals[7] = tVals[8]) & (tVals[7] < tVals[8]) & cr after tOut
+   set the caseSensitive to false
+   set the convertOctals to true
+   put (tVals[15] = 8) & (tVals[15] = 10) & ("010" = 8) & (010 = 8) & (tVals[13] = 16) & (tVals[7] = 5) & cr after tOut
+   set the convertOctals to false
+   put (tVals[15] = 8) & (tVals[15] = 10) & ("010" = 8) & (tVals[13] = 16) & (tVals[7] = 5) & cr after tOut
+   -- the same non-numeric strings compared repeatedly, then used after a change
+   local s1, s2
+   put "The quick brown fox" into s1
+   put "the quick brown fox" into s2
+   repeat 3 times
+      put (s1 = s2) & (s1 < s2) & (s1 = 5) & (s1 is a number) after tOut
+   end repeat
+   put "12" into s1
+   put (s1 = 12) & (s1 + 1) after tOut
+   put "x" after s1
+   put (s1 = 12) & (s1 is a number) after tOut
+   delete char -1 of s1
+   put (s1 = 12) & (s1 is a number) & (s1 * 2) & cr after tOut
+   put "abc" into s2
+   put (s2 is a number) & (s2 = 1) after tOut
+   put "1" before s2
+   delete char 2 to -1 of s2
+   put (s2 is a number) & (s2 = 1) & (s2 + 1) & cr after tOut
+   -- text found not to be a number, then changed in place into one (and back)
+   local tChanging, tKept
+   put "1,5" into tChanging
+   put (tChanging = 3) & (tChanging is a number) after tOut
+   replace "," with "." in tChanging
+   put (tChanging = 1.5) & (tChanging is a number) & (tChanging + 1) after tOut
+   replace "." with "x" in tChanging
+   put (tChanging = 1.5) & (tChanging is a number) & cr after tOut
+   put "12a" into tChanging
+   put tChanging into tKept
+   put (tChanging > 5) & (tKept is a number) after tOut
+   put "3" into char 3 of tChanging
+   put (tChanging > 5) & (tChanging * 2) & (tKept is a number) & (tKept = tChanging) after tOut
+   delete char 3 of tKept
+   put (tKept is a number) & (tKept + 1) & cr after tOut
+   put "abc" into tChanging
+   put (tChanging < 1) & (tChanging is a number) after tOut
+   replace "abc" with "42" in tChanging
+   put (tChanging < 100) & (tChanging is a number) & (tChanging + 0) after tOut
+   put "x7" into tChanging
+   put (tChanging = 7) after tOut
+   delete char 1 of tChanging
+   put (tChanging = 7) & (tChanging + 1) after tOut
+   put "9 apples" into tChanging
+   put (tChanging = 9) after tOut
+   put word 1 of tChanging into tChanging
+   put (tChanging = 9) & (tChanging / 3) after tOut
+   put "7;5" into tChanging
+   put (tChanging >= 7) after tOut
+   set the itemDelimiter to ";"
+   put item 2 of tChanging into item 1 of tChanging
+   put "." into char 2 of tChanging
+   put (tChanging >= 5) & (tChanging is a number) & (tChanging + 0) & cr after tOut
+   set the itemDelimiter to ","
+   -- mod
+   local tNums
+   put "0,1,-1,2,-2,3,-3,5,-5,7,10,-10,100,1000000,-1000000,4294967296,9007199254740992,-9007199254740992,9007199254740993,1e18,0.5,-0.5,2.5,-2.5,7.25,1e-9,3.0000001" into tNums
+   repeat for each item a in tNums
+      repeat for each item b in tNums
+         try
+            put (a mod b) & "|" & (a div b) & "|" & ((a + 0) mod (b + 0)) & "|" & (a wrap b) & "|" & ((0 - a) mod b) & space after tOut
+         catch tErr
+            put "ERR:" & item 1 of line 1 of tErr & space after tOut
+         end try
+      end repeat
+      put cr after tOut
+   end repeat
+   -- sign of a zero remainder shows up when it is divided into something
+   try
+      put (1 / (-4 mod 2)) & cr after tOut
+   catch tErr
+      put "ERR:" & item 1 of line 1 of tErr & cr after tOut
+   end try
+   put (-4 mod 2) & "," & (4 mod -2) & "," & (-0 mod 3) & "," & (-7 mod 7) & cr after tOut
+   set the numberFormat to "0.0"
+   put (-4 mod 2) & "," & (9 mod 4) & cr after tOut
+   put tOut
+end runProbe

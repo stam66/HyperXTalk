@@ -1,0 +1,49 @@
+script "numfmtprobe"
+on startup
+   local tTop
+   try
+      runProbe
+   catch tTop
+      put "UNCAUGHT:" && tTop & cr
+   end try
+   quit
+end startup
+
+command runProbe
+   local tFormats, tValues, tOut, tNum, tText, tNeg
+   put "0.######,0,00,0.00,0.0#,#.##,000.000,0.##########,00000,#,0.0,000,0.000000,00.##,#.#,0000000000.00,.##,0.,00.00####,000000000000" into tFormats
+   put "0;1;-1;5;9;10;42;-42;99;100;-100;1000000;123456789012;-123456789012;4294967296;2147483648;-2147483648;" & \
+         "9007199254740991;9007199254740992;9007199254740993;-9007199254740992;9007199254740994;1e15;1e16;1e18;1e20;-1e20;" & \
+         "0.5;-0.5;1.5;2.25;100.5;0.1;0.000001;0.0000001;-0.0000001;3.999999;3.9999999;123456.789;1e-10;0.30000000000000004" into tValues
+   -- formats are comma separated, values semicolon separated
+   local tFormatList
+   set the itemDelimiter to ","
+   put tFormats into tFormatList
+   set the itemDelimiter to ";"
+   repeat for each item tValue in tValues
+      put tValue + 0 into tNum
+      put 0 - tNum into tNeg
+      set the itemDelimiter to ","
+      repeat for each item tFormat in tFormatList
+         set the numberFormat to tFormat
+         put tNum & "" into tText
+         put tFormat & "|" & tValue & "|" & tText & "|" after tOut
+         put tNeg & "" into tText
+         put tText & "|" after tOut
+         put (tNum * 1) & "/" & (tNum + 1) & "/" & (tNum - 1) & "/" & (tNum * -0) & "/" & (0 * -1) & cr after tOut
+      end repeat
+      set the itemDelimiter to ";"
+   end repeat
+   set the numberFormat to "0.######"
+   -- loop counters, lengths, array keys
+   local i, tA
+   repeat with i = -3 to 12
+      put i & ":" & (i * 1000000) & ":" & (i / 2) & ":" & the length of (i & "x") & cr after tOut
+      put i into tA[i]
+   end repeat
+   local tKeys
+   put the keys of tA into tKeys
+   sort lines of tKeys numeric
+   put tKeys & cr after tOut
+   put tOut
+end runProbe

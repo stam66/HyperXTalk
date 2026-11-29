@@ -1,0 +1,589 @@
+script "hxtbench"
+
+/*
+hxtbench — interpreter micro-benchmarks for the HyperXTalk engine (suite v2).
+
+Run headless with the IDE engine, from the HyperXTalk checkout:
+   _build/mac/Release/HyperXTalk.app/Contents/MacOS/HyperXTalk -ui "Script Compiler/bench/hxtbench.hyperxtalkscript"
+or, more usefully, through bench/run.sh which repeats the set and keeps the
+best time per benchmark.
+
+Environment:
+   BENCH=<name>   run only one benchmark (e.g. BENCH=arith)
+   SCALE=<n>      multiply every iteration count by n (default 1)
+   REPEAT=<n>     run the whole set n times (default 1)
+
+Output is tab-separated: name, ms, ops, ns/op.
+
+Each benchmark does its set-up first, then times only the measured region
+(between "put the milliseconds into sT0" and "put ... into sMs") and returns
+the number of operations performed inside it. Tearing down the handler's
+locals is outside the timed region.
+*/
+
+local sCounter, sT0, sMs
+global gBench
+
+on startup
+   runSuite
+   quit
+end startup
+
+-- The suite proper. It is called from startup when the stack is run with
+-- the desktop engine and -ui, and by bench/server/runbench.lc when it is run
+-- with the server engine (which is how it is run on Windows).
+command runSuite
+   local tOnly, tScale, tRepeat
+   put $BENCH into tOnly
+   put $SCALE into tScale
+   if tScale is not a number then put 1 into tScale
+   put $REPEAT into tRepeat
+   if tRepeat is not a number then put 1 into tRepeat
+
+   put "name" & tab & "ms" & tab & "ops" & tab & "ns/op" & cr
+
+   repeat tRepeat times
+      repeat for each item tName in benchList()
+         if tOnly is not empty and tOnly is not tName then next repeat
+         benchRun tName, tScale
+      end repeat
+   end repeat
+end runSuite
+
+function benchList
+   return "loop_empty,arith,if_mod,div_op,compare_num,local_copy,global_access,script_local," & \
+         "num_from_string,string_from_num,num_format_float,string_compare," & \
+         "concat_after,concat_build," & \
+         "array_set,array_get,array_small,array_nested,array_strkey," & \
+         "func_call,func_locals,handler_call,recursion_fib,send_message,dispatch_message," & \
+         "chunk_item,chunk_word,chunk_line_random,for_each_line,for_each_word,char_loop," & \
+         "prop_custom,prop_builtin,do_statement,sort_lines"
+end benchList
+
+command benchRun pName, pScale
+   local tOps
+   put -1 into sMs
+   dispatch function ("bench_" & pName) with pScale
+   put the result into tOps
+   if tOps is not a number or tOps = 0 or sMs < 0 then
+      put pName & tab & "ERROR" & tab & tOps & cr
+   else
+      put pName & tab & sMs & tab & tOps & tab & format("%.1f", sMs * 1000000 / tOps) & cr
+   end if
+end benchRun
+
+----------------------------------------------------------------------
+-- control flow and variables
+----------------------------------------------------------------------
+
+function bench_loop_empty pScale
+   local N, i
+   put 3000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_loop_empty
+
+function bench_arith pScale
+   local N, i, x, tSum
+   put 2000000 * pScale into N
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i * 2 + 1 into x
+      add x to tSum
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_arith
+
+function bench_if_mod pScale
+   local N, i, a, b
+   put 2000000 * pScale into N
+   put 0 into a
+   put 0 into b
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      if i mod 2 = 0 then
+         add 1 to a
+      else
+         add 1 to b
+      end if
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_if_mod
+
+function bench_div_op pScale
+   local N, i, x
+   put 2000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i div 3 into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_div_op
+
+function bench_compare_num pScale
+   local N, i, a
+   put 2000000 * pScale into N
+   put 0 into a
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      if i > 1000 then add 1 to a
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_compare_num
+
+function bench_local_copy pScale
+   local N, i, x, y, z
+   put 2000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i into x
+      put x into y
+      put y into z
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_local_copy
+
+function bench_global_access pScale
+   local N, i, tSum
+   put 2000000 * pScale into N
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i into gBench
+      add gBench to tSum
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_global_access
+
+function bench_script_local pScale
+   local N, i, tSum
+   put 2000000 * pScale into N
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i into sCounter
+      add sCounter to tSum
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_script_local
+
+----------------------------------------------------------------------
+-- values and conversions
+----------------------------------------------------------------------
+
+function bench_num_from_string pScale
+   local N, i, s, x
+   put 2000000 * pScale into N
+   put "123" & "45" into s
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put s + i into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_num_from_string
+
+function bench_string_from_num pScale
+   local N, i, tStr, x
+   put 2000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i into tStr
+      put the length of tStr into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_string_from_num
+
+function bench_num_format_float pScale
+   local N, i, tStr, x
+   put 1000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i / 7 into tStr
+      put the length of tStr into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_num_format_float
+
+function bench_string_compare pScale
+   local N, i, s1, s2, tHits
+   put 2000000 * pScale into N
+   put "The quick brown fox" into s1
+   put "the quick brown fox" into s2
+   put 0 into tHits
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      if s1 = s2 then add 1 to tHits
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_string_compare
+
+----------------------------------------------------------------------
+-- strings
+----------------------------------------------------------------------
+
+function bench_concat_after pScale
+   local N, i, s
+   put 2000000 * pScale into N
+   put empty into s
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put "x" after s
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_concat_after
+
+function bench_concat_build pScale
+   local N, i, s
+   put 1000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put "a" & i & "b" into s
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_concat_build
+
+----------------------------------------------------------------------
+-- arrays
+----------------------------------------------------------------------
+
+function bench_array_set pScale
+   local N, i, tA
+   put 1000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i into tA[i]
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_array_set
+
+function bench_array_get pScale
+   local N, i, tA, tSum
+   put 1000000 * pScale into N
+   repeat with i = 1 to N
+      put i into tA[i]
+   end repeat
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      add tA[i] to tSum
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_array_get
+
+function bench_array_small pScale
+   -- set + get on a 1000-element array, over and over: the usual loop size
+   local tRounds, r, k, tA, tSum
+   put 1000 * pScale into tRounds
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat with r = 1 to tRounds
+      repeat with k = 1 to 1000
+         put k into tA[k]
+         add tA[k] to tSum
+      end repeat
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return tRounds * 2000
+end bench_array_small
+
+function bench_array_nested pScale
+   local tRounds, r, i, j, tA, tSum
+   put 50 * pScale into tRounds
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat with r = 1 to tRounds
+      repeat with i = 1 to 100
+         repeat with j = 1 to 100
+            put j into tA[i][j]
+            add tA[i][j] to tSum
+         end repeat
+      end repeat
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return tRounds * 20000
+end bench_array_nested
+
+function bench_array_strkey pScale
+   local N, i, tA, x
+   put 500000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put i into tA["k" & i]
+   end repeat
+   repeat with i = 1 to N
+      put tA["k" & i] into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N * 2
+end bench_array_strkey
+
+----------------------------------------------------------------------
+-- calls and messages
+----------------------------------------------------------------------
+
+private function add1 x
+   return x + 1
+end add1
+
+private function withLocals pA, pB
+   local tOne, tTwo, tThree, tFour
+   put pA into tOne
+   put pB into tTwo
+   put tOne + tTwo into tThree
+   put tThree * 2 into tFour
+   return tFour
+end withLocals
+
+private command addThree pA, pB, @pSum
+   add pA + pB to pSum
+end addThree
+
+private function fib n
+   if n < 2 then return n
+   return fib(n - 1) + fib(n - 2)
+end fib
+
+on noop
+end noop
+
+function bench_func_call pScale
+   local N, i, x
+   put 1000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put add1(i) into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_func_call
+
+function bench_func_locals pScale
+   local N, i, x
+   put 1000000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put withLocals(i, 3) into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_func_locals
+
+function bench_handler_call pScale
+   local N, i, tSum
+   put 1000000 * pScale into N
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      addThree i, 1, tSum
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_handler_call
+
+function bench_recursion_fib pScale
+   local tN, tCalls, r
+   put 25 into tN
+   -- a whole number of rounds, and at least one, whatever the scale
+   local tRounds
+   put max(1, pScale div 1) into tRounds
+   put the milliseconds into sT0
+   repeat with r = 1 to tRounds
+      get fib(tN)
+   end repeat
+   put the milliseconds - sT0 into sMs
+   -- fib(n) makes 2*fib(n+1)-1 calls
+   put (2 * fib(tN + 1) - 1) * tRounds into tCalls
+   return tCalls
+end bench_recursion_fib
+
+function bench_send_message pScale
+   local N, i
+   put 500000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      send "noop" to me
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_send_message
+
+function bench_dispatch_message pScale
+   local N, i
+   put 500000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      dispatch "noop" to me
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_dispatch_message
+
+----------------------------------------------------------------------
+-- chunks
+----------------------------------------------------------------------
+
+function bench_chunk_item pScale
+   local N, i, tLine, x
+   put 1000000 * pScale into N
+   repeat with i = 1 to 20
+      put "item" & i & "," after tLine
+   end repeat
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put item 10 of tLine into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_chunk_item
+
+function bench_chunk_word pScale
+   local N, i, tSentence, x
+   put 1000000 * pScale into N
+   put "the quick brown fox jumps over the lazy dog again and again" into tSentence
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put word 5 of tSentence into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_chunk_word
+
+function bench_chunk_line_random pScale
+   local N, i, tText, x
+   put 20000 * pScale into N
+   repeat with i = 1 to 5000
+      put "line number " & i & cr after tText
+   end repeat
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      put line ((i mod 5000) + 1) of tText into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_chunk_line_random
+
+function bench_for_each_line pScale
+   local N, i, tText, tSum
+   put 1000000 * pScale into N
+   repeat with i = 1 to N
+      put "line number " & i & cr after tText
+   end repeat
+   put 0 into tSum
+   put the milliseconds into sT0
+   repeat for each line tLine in tText
+      add the length of tLine to tSum
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_for_each_line
+
+function bench_for_each_word pScale
+   local N, i, tText, tCount
+   put 1000000 * pScale into N
+   repeat with i = 1 to N / 10
+      put "the quick brown fox jumps over the lazy dog again " & cr after tText
+   end repeat
+   put 0 into tCount
+   put the milliseconds into sT0
+   repeat for each word tWord in tText
+      add 1 to tCount
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return tCount
+end bench_for_each_word
+
+function bench_char_loop pScale
+   local N, i, s, tHits
+   put 1000000 * pScale into N
+   repeat with i = 1 to N / 5
+      put "abcde" after s
+   end repeat
+   put 0 into tHits
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      if char i of s is "a" then add 1 to tHits
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_char_loop
+
+----------------------------------------------------------------------
+-- properties and objects
+----------------------------------------------------------------------
+
+function bench_prop_custom pScale
+   local N, i, x
+   put 500000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      set the cBench of me to i
+      put the cBench of me into x
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N * 2
+end bench_prop_custom
+
+function bench_prop_builtin pScale
+   local N, i, x
+   put 200000 * pScale into N
+   try
+      if there is no button "hxtbenchBtn" of card 1 of me then
+         create invisible button "hxtbenchBtn" in card 1 of me
+      end if
+      put the milliseconds into sT0
+      repeat with i = 1 to N
+         set the label of button "hxtbenchBtn" of card 1 of me to i
+         put the width of button "hxtbenchBtn" of card 1 of me into x
+      end repeat
+      put the milliseconds - sT0 into sMs
+   catch e
+      return "cannot create button: " & e
+   end try
+   return N * 2
+end bench_prop_builtin
+
+----------------------------------------------------------------------
+-- parse at run time, and a library-bound control
+----------------------------------------------------------------------
+
+function bench_do_statement pScale
+   local N, i, x
+   put 100000 * pScale into N
+   put the milliseconds into sT0
+   repeat with i = 1 to N
+      do "put 1 + 2 into x"
+   end repeat
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_do_statement
+
+function bench_sort_lines pScale
+   local N, i, tText
+   put 200000 * pScale into N
+   repeat with i = 1 to N
+      put random(1000000) & cr after tText
+   end repeat
+   put the milliseconds into sT0
+   sort lines of tText numeric
+   put the milliseconds - sT0 into sMs
+   return N
+end bench_sort_lines

@@ -1,0 +1,56 @@
+script "wordprobe"
+on startup
+   local tTop
+   try
+      runProbe
+   catch tTop
+      put "UNCAUGHT:" && tTop & cr
+   end try
+   quit
+end startup
+
+command runProbe
+   local tOut, c, tText, tChar, tCount, tWord, tList
+   -- every code point up to U+3100: does it split words, as a native char where it has one and inside non-native text
+   repeat with c = 1 to 12544
+      put numToCodepoint(c) into tChar
+      put "ab" & tChar & "cd" into tText
+      put the number of words in tText after tOut
+      put the number of words in (tText & numToCodepoint(0x4E2D)) after tOut
+      if c mod 128 = 0 then put cr after tOut
+   end repeat
+   put cr after tOut
+   -- native chars 0..255 through numToChar / numToNativeChar as well
+   repeat with c = 1 to 255
+      put "ab" & numToNativeChar(c) & "cd" into tText
+      put the number of words in tText & (word 2 of tText is "cd") & (the number of chars in word 1 of tText) & space after tOut
+   end repeat
+   put cr after tOut
+   -- shapes of text: leading, trailing, repeated whitespace, quotes, lines, tabs, empty
+   put "the quick brown fox" & cr & "  leading spaces" & cr & "trailing   " & cr & tab & "tab" & tab & tab & "separated" & cr & \
+         quote & "a quoted phrase" & quote && "then" && quote & "unterminated" & cr & "next line" & cr & cr & "x" & numToCodepoint(160) & "y" & cr & \
+         "caf" & numToCodepoint(233) && "na" & numToCodepoint(239) & "ve" & cr & numToCodepoint(0x3000) & "wide" & numToCodepoint(0x2003) & "em" into tList
+   repeat for each line tLine in tList
+      put the number of words in tLine & ":" after tOut
+      repeat with c = 1 to the number of words in tLine + 1
+         put "[" & word c of tLine & "]" after tOut
+      end repeat
+      put "|" & word 2 to 3 of tLine & "|" & word -1 of tLine & "|" & (the last word of tLine) & cr after tOut
+   end repeat
+   put the number of words in tList & cr after tOut
+   repeat for each word tWord in tList
+      put "<" & tWord & ">" after tOut
+   end repeat
+   put cr after tOut
+   -- writing into words, and words of a mutable (appended-to) string
+   put "one two  three" into tText
+   put "TWO" into word 2 of tText
+   put " four" after tText
+   put "!" after word 3 of tText
+   delete word 1 of tText
+   put tText & "|" & the number of words in tText & "|" & word 2 of tText & cr after tOut
+   put empty into tText
+   put the number of words in tText & "[" & word 1 of tText & "]" & the number of words in "   " & cr after tOut
+   put wordOffset("fox", "the quick brown fox") & "," & wordOffset("x", "a  b" & tab & "x") & cr after tOut
+   put textEncode(tOut, "UTF-8")
+end runProbe

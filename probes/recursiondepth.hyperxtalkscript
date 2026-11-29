@@ -1,0 +1,51 @@
+script "depthprobe"
+local sDepth
+on startup
+   local tTop
+   try
+      runProbe
+   catch tTop
+      put "UNCAUGHT:" && tTop & cr
+   end try
+   quit
+end startup
+
+command runProbe
+   local tErr
+   put 0 into sDepth
+   try
+      get recurse(1)
+   catch tErr
+   end try
+   put "recursionLimit" && the recursionLimit & cr
+   put "max depth (function, 1 param)" && sDepth & cr
+   put "bytes per level" && format("%.0f", the recursionLimit / sDepth) & cr
+   put 0 into sDepth
+   try
+      get recurseLocals(1, 2)
+   catch tErr
+   end try
+   put "max depth (2 params, 4 locals)" && sDepth & cr
+   put "bytes per level" && format("%.0f", the recursionLimit / sDepth) & cr
+   put 0 into sDepth
+   try
+      recurseCmd 1
+   catch tErr
+   end try
+   put "max depth (command)" && sDepth & cr
+   put "bytes per level" && format("%.0f", the recursionLimit / sDepth) & cr
+end runProbe
+function recurse n
+   put n into sDepth
+   return recurse(n + 1)
+end recurse
+function recurseLocals n, m
+   local a, b, c, d
+   put n into sDepth
+   put n into a
+   return recurseLocals(a + 1, m)
+end recurseLocals
+command recurseCmd n
+   put n into sDepth
+   recurseCmd n + 1
+end recurseCmd
