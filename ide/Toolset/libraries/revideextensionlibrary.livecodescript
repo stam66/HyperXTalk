@@ -1070,7 +1070,8 @@ end __extensionsLoad
 
 # Walk the user libraries folder and start using each installed script library.
 # Each library lives in its own subfolder (named after the package), containing
-# one .livecodescript file. This mirrors the layout hxtpm uses when installing.
+# one .livecodescript or .hyperxtalkscript file. This mirrors the layout hxtpm
+# uses when installing.
 private command __userLibrariesLoad
    local tLibrariesFolder
    put revIDESpecialFolderPath("user libraries") into tLibrariesFolder
@@ -1089,7 +1090,7 @@ private command __userLibrariesLoad
       __revIDEBareLibraryWarn the result
 
       repeat for each line tFile in files(tPackagePath)
-         if tFile ends with ".livecodescript" then
+         if tFile ends with ".livecodescript" or tFile ends with ".hyperxtalkscript" then
             local tLibPath
             put tPackagePath & slash & tFile into tLibPath
             try

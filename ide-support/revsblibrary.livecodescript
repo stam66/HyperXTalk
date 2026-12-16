@@ -1218,7 +1218,7 @@ function revSBStackNameFromScriptLibraryName pLib
             local tPackagePath, tFile
             put tLibsFolder & slash & pLib into tPackagePath
             repeat for each line tFile in files(tPackagePath)
-               if tFile ends with ".livecodescript" then
+               if tFile ends with ".livecodescript" or tFile ends with ".hyperxtalkscript" then
                   return tPackagePath & slash & tFile
                end if
             end repeat
@@ -1244,7 +1244,7 @@ private function __HxtpmScriptLibraries
       put tLibsFolder & slash & tPackageFolder into tPackagePath
 
       repeat for each line tFile in files(tPackagePath)
-         if tFile ends with ".livecodescript" then
+         if tFile ends with ".livecodescript" or tFile ends with ".hyperxtalkscript" then
             local tLibPath, tEntry
             put tPackagePath & slash & tFile into tLibPath
             put tPackageFolder into tEntry["title"]
@@ -2962,10 +2962,10 @@ private command __InitialiseUserLibraryPatterns
       local tPackagePath
       put tLibsFolder & slash & tPackageFolder into tPackagePath
 
-      -- Find the .livecodescript file inside the package folder
+      -- Find the script file inside the package folder
       local tStackName
       repeat for each line tFile in files(tPackagePath)
-         if tFile ends with ".livecodescript" then
+         if tFile ends with ".livecodescript" or tFile ends with ".hyperxtalkscript" then
             -- The library is loaded at IDE startup under its declared script name,
             -- which by hxtpm convention matches the package folder name.
             if there is a stack tPackageFolder then

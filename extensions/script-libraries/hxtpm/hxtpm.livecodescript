@@ -20,16 +20,35 @@ HyperXTalk. If not, see <http://www.gnu.org/licenses/>.
 -- Script-local state
 -- ---------------------------------------------------------------------------
 
--- In-memory cache of the sources list.  Loaded lazily from disk on first use.
--- Each element is an array with keys: name, url|path, pinned (optional bool).
--- The official HyperXTalk source is always element 1 and is pinned.
+-- The gallery every installation starts with. It is always source 1 and
+-- cannot be removed.
+constant kOfficialName = "HyperXTalk Gallery"
+constant kOfficialURL = "https://stam66.github.io/hxtRegistry"
+
+-- The list format this library reads (index.json's "schema").
+constant kSchema = 2
+
+-- A list is fetched again when it is older than this many seconds.
+constant kListLifetime = 300
+
+-- An install that has made no progress for this long is taken to be dead.
+constant kJobTimeout = 600
+
+-- The sources list. Loaded from disk on first use. Each element is an array
+-- with keys: name, url or path, pinned (true for the official gallery).
 local sSources
 
--- State for in-progress async downloads, keyed by download URL.
--- Each element is an array with keys: name, version, versionData, sourceName,
--- tempPath, type (lcs|lce|lcp), callerTarget, completionMessage, and for lcp: filename.
--- libURLDownloadToFile callbacks look up this table by URL to resume the install.
-local sPendingInstalls
+-- Lists already fetched, keyed by source name: ["entries"][id], ["time"].
+local sLists
+
+-- The install or update in progress, or empty. One runs at a time.
+local sJob
+
+-- The demo being fetched, or empty.
+local sDemo
+
+-- Callers waiting for a checksum, keyed by URL.
+local sChecksums
 
 -- ---------------------------------------------------------------------------
 -- Extension lifecycle
@@ -63,131 +82,112 @@ Author: HyperXTalk
 
 Type: library
 
-Version: 1.2.0
+Version: 2.0.0
 
 Description:
-Script library for installing, updating, and removing HyperXTalk packages
-from the hxtpm registry.
+Script library for installing, updating and removing the extensions, script
+libraries and plugins listed in a HyperXTalk Gallery.
 
-Packages are hosted on GitHub or stored locally. Three package types are
-supported:
+A gallery is a website with an index.json at its root, built from a registry
+of entries (see the hxtRegistry repository). Each entry names its files, and
+each file has a kind, a role and a SHA-256 checksum. The library has no window
+of its own; any interface can sit on top of it.
 
-  lcs - Script libraries. Installed to the user libraries folder as a named
-        subfolder containing the .livecodescript file. Loaded immediately via
-        start using stack. No IDE restart required.
+What happens to a file depends on its kind and on the entry:
 
-  lce - Pre-compiled HyperXTalk Extension packages (.lce zip). Installed to the
-        user extensions folder via the IDE extension manager. Loaded immediately
-        via load extension from file. No IDE restart required.
+  extension     An .lce package. Installed through the IDE's extension manager
+                and loaded at once.
 
-  lcp - HyperXTalk IDE plugins. The plugin stack file is placed directly in the
-        user plugins folder. The IDE plugin registry is refreshed via
-        revIDEUpdatePlugins immediately after install or uninstall.
-        No IDE restart required.
+  script        A script-only stack. In a plugin entry it goes into the user
+                plugins folder. Otherwise it is a script library: it goes into
+                its own folder in the user libraries folder and is loaded at
+                once.
 
-Multiple package sources are supported. A source can be a remote GitHub-hosted
-registry or a local folder on disk. The official HyperXTalk source is always
-present and cannot be removed; additional sources can be added by developers
-or users. Packages are resolved in source order; the first source that
-provides a package wins.
+  entries with  Their script and other files go together into one folder in
+  a package     the user extensions folder, named <package>.<version>. The IDE
+                loads that folder the next time it starts.
 
-The sources list is stored in a JSON file at:
+Only files whose role is install are installed. Files whose role is optional
+are installed as well when asked for. Files whose role is demo can be opened
+with hxtpmOpenDemo and are never installed.
+
+Every file is downloaded and checked against its checksum before anything is
+changed, so a failed download leaves the installed version in place. Files
+without a checksum are refused. Files from the official gallery must be hosted
+on GitHub; files from a source you added must use https.
+
+Several sources are supported. A source is a gallery's address or a local
+folder that holds an index.json. The official gallery is always first and
+cannot be removed. Sources are searched in order and the first one that lists
+a package wins, unless a source is named.
+
+The sources list is stored at:
    <UserLibraries>/.hxtpm/sources.json
 
-Package metadata (hxtpm.json) is written alongside each installed package:
-   lcs  - <UserLibraries>/<name>/hxtpm.json
-   lce  - <UserExtensions>/<name>.<version>/hxtpm.json
-   lcp  - <UserPlugins>/.hxtpm/<name>/hxtpm.json
+The record of what has been installed is stored at:
+   <UserLibraries>/.hxtpm/installed.json
 
-Install and update commands are asynchronous: they return immediately and
-deliver their result via a message dispatched to the calling object.
-Uninstall and source-management commands are synchronous and return empty on
-success or an error message via the result.
-
-Authoring checksums:
-
-Use hxtpmComputeChecksum to get the correct sha256 value for a package file
-URL before writing it into package.json. This downloads the file through
-HyperXTalk's own network stack and hashes it identically to how the install
-pipeline verifies it, guaranteeing the values will match.
+Installing, updating, opening a demo and computing a checksum do not block.
+The command returns at once and the calling object is sent a message when the
+work is done. One install or update runs at a time.
+Uninstalling and managing sources are synchronous and return empty, or an
+error message, in the result.
 
 Usage example:
 ```
-   -- Browse all packages available across all sources
+   -- List what the sources offer
    put hxtpmAvailable() into tAll
    repeat for each key tName in tAll
-      put tName && tAll[tName]["latest"] & return after field "packageList"
+      put tName && tAll[tName]["version"] & return after field "packageList"
    end repeat
 
-   -- Install the latest version of a package (resolved from all sources)
-   hxtpmInstall "com.example.library.myutils"
+   -- Install the current version of a package
+   hxtpmInstall "hxtsplitter"
 
-   on hxtpmInstallComplete pName, pError
+   on hxtpmInstallComplete pName, pError, pRestartNeeded
       if pError is not empty then answer error pError
    end hxtpmInstallComplete
-
-   -- Install a specific version
-   hxtpmInstall "com.example.library.myutils", "1.2.0"
-
-   -- Manage sources
-   hxtpmSourceAdd "Acme Corp", "https://raw.githubusercontent.com/acme/hxtpm-packages/main"
-   hxtpmSourceAdd "Local Dev", "/Users/me/dev/my-packages"
-   hxtpmSourceRemove "Acme Corp"
-   put hxtpmSourceList() into tSources
 
    -- Check what is installed
    put hxtpmInstalled() into tInstalled
    repeat for each key tName in tInstalled
-      put tName && tInstalled[tName]["version"] & return after field "packageList"
+      put tName && tInstalled[tName]["version"] & return after field "installedList"
    end repeat
 
-   -- Uninstall / update
-   hxtpmUninstall "com.example.library.myutils"
+   -- Update and uninstall
+   hxtpmUpdate "hxtsplitter"
+
+   hxtpmUninstall "hxtsplitter"
    if the result is not empty then answer error the result
 
-   hxtpmUpdate "com.example.library.myutils"
-
-   on hxtpmUpdateComplete pName, pError
-      if pError is not empty then answer error pError
-   end hxtpmUpdateComplete
-
-   -- Compute the correct checksum for a URL before writing it into package.json
-   hxtpmComputeChecksum "https://raw.githubusercontent.com/example/repo/main/MyLib.lcs"
-
-   on hxtpmChecksumComplete pURL, pChecksum, pError
-      if pError is not empty then answer error pError
-      -- paste pChecksum directly into the "checksum" field of package.json
-   end hxtpmChecksumComplete
+   -- Manage sources
+   hxtpmSourceAdd "Acme Corp", "https://acme.github.io/gallery"
+   hxtpmSourceAdd "Local Dev", "/Users/me/dev/my-gallery/site"
+   hxtpmSourceRemove "Acme Corp"
 ```
 
 */
 
 -- ---------------------------------------------------------------------------
--- Public API - source management
+-- Public API - sources
 -- ---------------------------------------------------------------------------
 
 /**
 
-Summary: Add a new package source.
+Summary: Add a package source.
 
 Parameters:
-pName: A short human-readable name for the source, e.g. "Acme Corp Packages".
-pURLOrPath: Either a base URL for a remote source (e.g.
-   "https://raw.githubusercontent.com/acme/hxtpm-packages/main") or an
-   absolute local folder path (e.g. "/Users/me/dev/my-packages").
-   The source must expose an index.json at its root.
+pName: A short name for the source, e.g. "Acme Corp".
+pURLOrPath: The address of a gallery (e.g. "https://acme.github.io/gallery")
+   or the absolute path of a local folder. Either must hold an index.json.
 
 Description:
-Validates the source by fetching its index.json, then appends it to the
-sources list. Local paths are implicitly trusted. Remote sources added by
-the user are trusted by act of adding them. The result is empty on success
-or an error message on failure.
+Reads the source's index.json to check that it is a gallery list this library
+can read, then adds the source to the end of the list. The result is empty on
+success or an error message on failure.
 
 Example:
-   hxtpmSourceAdd "Acme Corp", "https://raw.githubusercontent.com/acme/hxtpm-pkgs/main"
-   if the result is not empty then answer error the result
-
-   hxtpmSourceAdd "Local Dev", "/Users/me/dev/local-repo"
+   hxtpmSourceAdd "Acme Corp", "https://acme.github.io/gallery"
    if the result is not empty then answer error the result
 
 */
@@ -195,68 +195,51 @@ command hxtpmSourceAdd pName, pURLOrPath
    if pName is empty or pURLOrPath is empty then
       return "Both a name and a URL or path are required"
    end if
+   if the number of lines of pName > 1 or the number of lines of pURLOrPath > 1 then
+      return "The name and the URL or path must each be one line"
+   end if
 
-   local tSources
+   local tSources, i
    put _loadSources() into tSources
-
-   -- Reject duplicates
-   repeat for each key tIdx in tSources
-      if tSources[tIdx]["name"] is pName then
+   repeat with i = 1 to the number of elements of tSources
+      if tSources[i]["name"] is pName then
          return "A source named '" & pName & "' already exists"
       end if
    end repeat
 
-   -- Build source entry and determine base for index fetch
-   local tNewSource, tBase
+   local tNewSource
    if pURLOrPath begins with "/" or char 2 of pURLOrPath is ":" then
-      -- Looks like a local absolute path (Unix /… or Windows C:\…)
+      -- a local folder (Unix /... or Windows C:\...)
       if there is not a folder pURLOrPath then
          return "Local path does not exist: " & pURLOrPath
       end if
       put pURLOrPath into tNewSource["path"]
-      put "file:" & pURLOrPath into tBase
    else
       put pURLOrPath into tNewSource["url"]
-      put pURLOrPath into tBase
    end if
    put pName into tNewSource["name"]
 
-   -- Validate: the source must serve a readable index.json
-   local tTestRaw
-   unload URL (tBase & "/index.json")
-   put URL (tBase & "/index.json") into tTestRaw
-   if the result is not empty or tTestRaw is empty then
-      return "Could not fetch index.json from source." && \
-            "Check the URL or path and try again."
-   end if
-   local tTestIndex
-   put JsonImport(tTestRaw) into tTestIndex
-   if tTestIndex is not an array or tTestIndex["packages"] is empty then
-      return "Source index.json is not a valid hxtpm index"
-   end if
+   local tIndex
+   put _readIndex(_sourceBase(tNewSource)) into tIndex
+   if tIndex is not an array then return tIndex
 
-   -- Append and persist
-   local tNext
-   put the number of elements of tSources + 1 into tNext
-   put tNewSource into tSources[tNext]
+   put tNewSource into tSources[the number of elements of tSources + 1]
    put tSources into sSources
    _saveSources
-
    return empty
 end hxtpmSourceAdd
 
 /**
 
-Summary: Remove a previously added source.
+Summary: Remove a source that was added earlier.
 
 Parameters:
-pName: The name of the source to remove (as it was given to hxtpmSourceAdd).
+pName: The name the source was given.
 
 Description:
-Removes the named source from the list. The official HyperXTalk source is
-pinned and cannot be removed. Removing a source does not uninstall packages
-that were installed from it. The result is empty on success or an error
-message on failure.
+Removes the source from the list. The official gallery cannot be removed.
+Packages that were installed from the source stay installed. The result is
+empty on success or an error message on failure.
 
 Example:
    hxtpmSourceRemove "Acme Corp"
@@ -264,45 +247,39 @@ Example:
 
 */
 command hxtpmSourceRemove pName
-   local tSources
+   local tSources, tKept, tFound, i
    put _loadSources() into tSources
-
-   local tNewSources, tCount, tFound
-   put 1 into tCount
-   repeat for each key tIdx in tSources
-      if tSources[tIdx]["name"] is pName then
+   put false into tFound
+   repeat with i = 1 to the number of elements of tSources
+      if tSources[i]["name"] is pName then
          put true into tFound
-         if tSources[tIdx]["pinned"] then
+         if tSources[i]["pinned"] is true then
             return "Cannot remove the pinned source '" & pName & "'"
          end if
-         -- Skip: don't copy into tNewSources
       else
-         put tSources[tIdx] into tNewSources[tCount]
-         add 1 to tCount
+         put tSources[i] into tKept[the number of elements of tKept + 1]
       end if
    end repeat
+   if not tFound then return "Source not found: " & pName
 
-   if not tFound then
-      return "Source not found: " & pName
-   end if
-
-   put tNewSources into sSources
+   put tKept into sSources
+   delete variable sLists[pName]
    _saveSources
    return empty
 end hxtpmSourceRemove
 
 /**
 
-Summary: Return the current list of package sources.
+Summary: Return the list of package sources.
 
 Returns:
-A numerically-keyed array. Each element contains: name, url or path,
-and optionally pinned (true for the official source).
+A numerically keyed array, in search order. Each element has name, url or
+path, and pinned (true for the official gallery).
 
 Example:
    put hxtpmSourceList() into tSources
-   repeat for each key tIdx in tSources
-      put tSources[tIdx]["name"] & return after field "sourceList"
+   repeat with i = 1 to the number of elements of tSources
+      put tSources[i]["name"] & return after field "sourceList"
    end repeat
 
 */
@@ -310,8 +287,201 @@ function hxtpmSourceList
    return _loadSources()
 end hxtpmSourceList
 
+/**
+
+Summary: Forget the lists already fetched, so the next request reads them again.
+
+Parameters:
+pSourceName: The source to forget. Leave empty for all sources.
+
+Description:
+A source's list is kept for a few minutes after it is fetched. Call
+hxtpmRefresh to make the next request fetch it again, for instance when the
+user asks to check for updates.
+
+Example:
+   hxtpmRefresh
+   put hxtpmAvailable() into tAll
+
+*/
+command hxtpmRefresh pSourceName
+   if pSourceName is empty then
+      put empty into sLists
+   else
+      delete variable sLists[pSourceName]
+   end if
+end hxtpmRefresh
+
 -- ---------------------------------------------------------------------------
--- Public API - packages (commands)
+-- Public API - what is available
+-- ---------------------------------------------------------------------------
+
+/**
+
+Summary: Return the packages a source offers.
+
+Parameters:
+pSourceName: The source to list. Leave empty for all sources; a package that
+   several sources list is taken from the first.
+
+Returns:
+An array keyed by package name (the entry's id). Each element is the entry
+as the gallery lists it (name, summary, type, author, repo, license, version,
+platforms, minEngine, files, history and so on) with source added: the name of
+the source it came from. Empty if no list could be read.
+
+Example:
+   put hxtpmAvailable() into tAll
+   repeat for each key tName in tAll
+      put tAll[tName]["name"] && tAll[tName]["version"] & return after field "packageList"
+   end repeat
+
+*/
+function hxtpmAvailable pSourceName
+   local tSources, tAll, tEntries, tName, i
+   put _loadSources() into tSources
+   repeat with i = 1 to the number of elements of tSources
+      if pSourceName is not empty and tSources[i]["name"] is not pSourceName then next repeat
+      put _sourceEntries(tSources[i]) into tEntries
+      repeat for each key tName in tEntries
+         if tAll[tName] is not an array then
+            put tEntries[tName] into tAll[tName]
+            put tSources[i]["name"] into tAll[tName]["source"]
+         end if
+      end repeat
+   end repeat
+   return tAll
+end hxtpmAvailable
+
+/**
+
+Summary: Return what a source lists for one package.
+
+Parameters:
+pName: The package name.
+pSourceName: The source to look in. Leave empty to search all sources in order.
+
+Returns:
+The entry as an array, with source added, or empty if no source lists it.
+
+Example:
+   put hxtpmInfo("hxtsplitter") into tInfo
+   put tInfo["summary"] into field "summary"
+
+*/
+function hxtpmInfo pName, pSourceName
+   return _findEntry(pName, pSourceName)
+end hxtpmInfo
+
+/**
+
+Summary: Return the versions of a package that can be installed, newest first.
+
+Parameters:
+pName: The package name.
+pSourceName: The source to look in. Leave empty to search all sources in order.
+
+Returns:
+A list of version strings, one per line, or empty if no source lists the
+package.
+
+Example:
+   put hxtpmVersions("hxtnet") into field "versions"
+
+*/
+function hxtpmVersions pName, pSourceName
+   local tEntry, tVersions, tSorted, tVersion, tPlaced, i
+   put _findEntry(pName, pSourceName) into tEntry
+   if tEntry is not an array then return empty
+   put tEntry["version"] into tVersions
+   repeat with i = 1 to the number of elements of tEntry["history"]
+      put return & tEntry["history"][i]["version"] after tVersions
+   end repeat
+
+   -- newest first, comparing the parts as numbers
+   repeat for each line tVersion in tVersions
+      put false into tPlaced
+      repeat with i = 1 to the number of lines of tSorted
+         if hxtpmCompareVersions(tVersion, line i of tSorted) > 0 then
+            put tVersion & return before line i of tSorted
+            put true into tPlaced
+            exit repeat
+         end if
+      end repeat
+      if not tPlaced then
+         if tSorted is empty then
+            put tVersion into tSorted
+         else
+            put return & tVersion after tSorted
+         end if
+      end if
+   end repeat
+   return tSorted
+end hxtpmVersions
+
+/**
+
+Summary: Return the current version of a package.
+
+Parameters:
+pName: The package name.
+pSourceName: The source to look in. Leave empty to search all sources in order.
+
+Returns:
+The version string, or empty if no source lists the package.
+
+Example:
+   put hxtpmLatestVersion("hxtsplitter") into tLatest
+
+*/
+function hxtpmLatestVersion pName, pSourceName
+   local tEntry
+   put _findEntry(pName, pSourceName) into tEntry
+   return tEntry["version"]
+end hxtpmLatestVersion
+
+/**
+
+Summary: Compare two version strings part by part.
+
+Parameters:
+pA: A version string, e.g. "1.10.0".
+pB: Another version string.
+
+Returns:
+1 if pA is the newer, -1 if pB is the newer, 0 if they are the same.
+
+Description:
+The parts between the dots are compared as numbers, so 1.10.0 is newer than
+1.9.0. A part with a suffix (1.0.0-beta) is older than the same part without.
+
+Example:
+   if hxtpmCompareVersions(hxtpmLatestVersion(tName), hxtpmInstalledVersion(tName)) > 0 then
+      put "Update available" into field "status"
+   end if
+
+*/
+function hxtpmCompareVersions pA, pB
+   local tCount, tNumA, tNumB, tRestA, tRestB, i
+   set the itemDelimiter to "."
+   put max(the number of items of pA, the number of items of pB) into tCount
+   repeat with i = 1 to tCount
+      put _versionPart(item i of pA, tRestA) into tNumA
+      put _versionPart(item i of pB, tRestB) into tNumB
+      if tNumA > tNumB then return 1
+      if tNumA < tNumB then return -1
+      if tRestA is not tRestB then
+         if tRestA is empty then return 1
+         if tRestB is empty then return -1
+         if tRestA > tRestB then return 1
+         return -1
+      end if
+   end repeat
+   return 0
+end hxtpmCompareVersions
+
+-- ---------------------------------------------------------------------------
+-- Public API - install, update, uninstall
 -- ---------------------------------------------------------------------------
 
 /**
@@ -319,31 +489,26 @@ end hxtpmSourceList
 Summary: Install a package.
 
 Parameters:
-pName: The package name, e.g. "com.example.library.myutils".
-pVersion: A specific version string. If omitted, the latest version is installed.
+pName: The package name.
+pVersion: The version to install. Leave empty for the current version.
+pSourceName: The source to install from. Leave empty to use the first source
+   that lists the package.
+pWithOptional: True to install the entry's optional files as well.
 
 Description:
-Searches all configured sources in order and installs the package from the
-first source that provides it. The install is asynchronous: hxtpmInstall
-returns immediately and the caller receives an hxtpmInstallComplete message
-when the install finishes (whether it succeeded or failed).
+Downloads the package's files, checks each against its checksum, and only
+then installs them. If the package is already installed, the installed version
+is replaced once the new files have been checked.
 
-The package type determines how it is installed:
-
-  lcs - Placed in the user libraries folder and loaded immediately via
-        start using stack.
-  lce - Installed via the IDE extension manager and loaded immediately.
-  lcp - Stack file placed in the user plugins folder; the IDE plugin registry
-        is refreshed immediately via revIDEUpdatePlugins.
-
-No IDE restart is required for any package type.
+hxtpmInstall returns at once. When the install has finished or failed, the
+calling object is sent hxtpmInstallComplete with the package name, an error
+message (empty on success) and true if the package will only load the next
+time the IDE starts.
 
 Example:
-   -- Trigger install
-   hxtpmInstall "com.example.library.myutils"
+   hxtpmInstall "hxtsplitter"
 
-   -- Handle the result
-   on hxtpmInstallComplete pName, pError
+   on hxtpmInstallComplete pName, pError, pRestartNeeded
       if pError is not empty then
          answer error pError
       else
@@ -352,1401 +517,883 @@ Example:
    end hxtpmInstallComplete
 
 */
-command hxtpmInstall pName, pVersion
-   -- Capture the calling object now, while the message path is intact.
-   -- The download callbacks fire asynchronously from a different context, so
-   -- they must dispatch hxtpmInstallComplete explicitly to this object.
-   local tCallerTarget
-   put the long id of the target into tCallerTarget
-   local tMsg
-   put "hxtpmInstallComplete" into tMsg
-
-   local tPackage
-   put _fetchPackageInfo(pName) into tPackage
-   if tPackage is empty then
-      dispatch tMsg to tCallerTarget with pName, "Package not found in any configured source: " & pName
-      exit hxtpmInstall
-   end if
-
-   if pVersion is empty then
-      put _latestVersion(tPackage) into pVersion
-   end if
-
-   if tPackage["versions"][pVersion] is empty then
-      dispatch tMsg to tCallerTarget with pName, "Version" && pVersion && "not found for" && pName
-      exit hxtpmInstall
-   end if
-
-   local tType
-   put tPackage["type"] into tType
-
-   if tType is "lcs" then
-      _installLCSBegin pName, pVersion, tPackage["versions"][pVersion], tPackage["source"], tPackage["sourceBase"], tCallerTarget, tMsg
-   else if tType is "lce" then
-      _installLCEBegin pName, pVersion, tPackage["versions"][pVersion], tPackage["source"], tPackage["sourceBase"], tCallerTarget, tMsg
-   else if tType is "lcp" then
-      _installLCPBegin pName, pVersion, tPackage["versions"][pVersion], tPackage["source"], tPackage["sourceBase"], tCallerTarget, tMsg
-   else if tType is "multi" then
-      _installMultiBegin pName, pVersion, tPackage["versions"][pVersion], tPackage["source"], tPackage["sourceBase"], tCallerTarget, tMsg
-   else
-      dispatch tMsg to tCallerTarget with pName, "Unknown package type: " & tType
-   end if
+command hxtpmInstall pName, pVersion, pSourceName, pWithOptional
+   local tCaller
+   put the long id of the target into tCaller
+   _begin pName, pVersion, pSourceName, (pWithOptional is true), tCaller, "hxtpmInstallComplete"
 end hxtpmInstall
+
+/**
+
+Summary: Update an installed package to the current version.
+
+Parameters:
+pName: The package name.
+
+Description:
+Looks the package up in the source it was installed from, or in the other
+sources if that one no longer lists it, and installs the current version in
+place of the installed one. Optional files are installed again if they were
+installed before. The installed version is only removed once the new files
+have been downloaded and checked.
+
+hxtpmUpdate returns at once. The calling object is sent hxtpmUpdateComplete
+with the same parameters as hxtpmInstallComplete. If the package is already
+at the current version the message is sent with an empty error.
+
+Example:
+   hxtpmUpdate "hxtsplitter"
+
+   on hxtpmUpdateComplete pName, pError, pRestartNeeded
+      if pError is not empty then answer error pError
+   end hxtpmUpdateComplete
+
+*/
+command hxtpmUpdate pName
+   local tCaller, tRecords, tEntry
+   put the long id of the target into tCaller
+   put _records() into tRecords
+   if tRecords[pName] is not an array then
+      _tell tCaller, "hxtpmUpdateComplete", pName, "Package not installed: " & pName
+      exit hxtpmUpdate
+   end if
+
+   put _findEntry(pName, tRecords[pName]["source"]) into tEntry
+   if tEntry is not an array then put _findEntry(pName) into tEntry
+   if tEntry is not an array then
+      _tell tCaller, "hxtpmUpdateComplete", pName, "No source lists " & pName
+      exit hxtpmUpdate
+   end if
+
+   if hxtpmCompareVersions(tEntry["version"], tRecords[pName]["version"]) is 0 then
+      _tell tCaller, "hxtpmUpdateComplete", pName, empty, false
+      exit hxtpmUpdate
+   end if
+
+   _begin pName, empty, tEntry["source"], (tRecords[pName]["optional"] is true), tCaller, "hxtpmUpdateComplete"
+end hxtpmUpdate
 
 /**
 
 Summary: Uninstall an installed package.
 
 Parameters:
-pName: The package name to remove.
+pName: The package name.
 
 Description:
-Removes the installed package and cleans up its files. Behaviour by type:
-
-  lcs - Stops using the stack and deletes the package subfolder from the user
-        libraries folder.
-  lce - Unloads and removes the extension via the IDE extension manager.
-  lcp - Deletes the plugin stack file from the user plugins folder and refreshes
-        the IDE plugin registry via revIDEUpdatePlugins.
-
-The result is empty on success or an error message on failure.
+Removes everything hxtpm installed for the package: extensions are unloaded
+and removed through the IDE's extension manager, script libraries are stopped
+and their folders deleted, and plugin files are deleted. The result is empty
+on success or an error message on failure.
 
 Example:
-   hxtpmUninstall "com.example.library.myutils"
+   hxtpmUninstall "hxtsplitter"
    if the result is not empty then answer error the result
 
 */
 command hxtpmUninstall pName
-   if not hxtpmIsInstalled(pName) then
+   local tRecords, tError
+   if hxtpmBusy() is pName then
+      return pName && "is being installed"
+   end if
+   put _records() into tRecords
+   if tRecords[pName] is not an array then
       return "Package not installed: " & pName
    end if
-
-   local tMeta
-   put _readInstalledMeta(pName) into tMeta
-
-   if tMeta["type"] is "lcs" then
-      return _uninstallLCS(pName)
-   else if tMeta["type"] is "lce" then
-      return _uninstallLCE(pName)
-   else if tMeta["type"] is "lcp" then
-      return _uninstallLCP(pName)
-   else if tMeta["type"] is "multi" then
-      return _uninstallMulti(pName, tMeta)
-   else
-      return "Unknown installed package type: " & tMeta["type"]
-   end if
+   _removeItems tRecords[pName]["items"]
+   put the result into tError
+   delete variable tRecords[pName]
+   _saveRecords tRecords
+   return tError
 end hxtpmUninstall
 
 /**
 
-Summary: Update an installed package to the latest version from its source.
+Summary: Return the name of the package being installed or updated.
 
-Parameters:
-pName: The package name to update.
-
-Description:
-Fetches the latest version from whichever source originally provided the
-package, uninstalls the current version, and installs the latest. If already
-at the latest version, hxtpmUpdateComplete is dispatched immediately with an
-empty error.
-
-The update is asynchronous: hxtpmUpdate returns immediately and the caller
-receives an hxtpmUpdateComplete message when the update finishes. The message
-signature is identical to hxtpmInstallComplete - pName and pError.
+Returns:
+The package name, or empty when nothing is in progress.
 
 Example:
-   -- Trigger update
-   hxtpmUpdate "com.example.library.myutils"
-
-   -- Handle the result
-   on hxtpmUpdateComplete pName, pError
-      if pError is not empty then
-         answer error pError
-      else
-         answer "Updated" && pName
-      end if
-   end hxtpmUpdateComplete
+   if hxtpmBusy() is not empty then put "Installing" && hxtpmBusy() into field "status"
 
 */
-command hxtpmUpdate pName
-   local tCallerTarget
-   put the long id of the target into tCallerTarget
+function hxtpmBusy
+   if sJob is an array and not _jobIsDead() then return sJob["name"]
+   return empty
+end hxtpmBusy
 
-   if not hxtpmIsInstalled(pName) then
-      dispatch "hxtpmUpdateComplete" to tCallerTarget with pName, "Package not installed: " & pName
-      exit hxtpmUpdate
-   end if
-
-   local tLatest
-   put hxtpmLatestVersion(pName) into tLatest
-   if tLatest is empty then
-      dispatch "hxtpmUpdateComplete" to tCallerTarget with pName, "Could not fetch registry info for: " & pName
-      exit hxtpmUpdate
-   end if
-
-   if tLatest is hxtpmInstalledVersion(pName) then
-      dispatch "hxtpmUpdateComplete" to tCallerTarget with pName, empty -- already at latest
-      exit hxtpmUpdate
-   end if
-
-   hxtpmUninstall pName
-   local tErr
-   put the result into tErr
-   if tErr is not empty then
-      dispatch "hxtpmUpdateComplete" to tCallerTarget with pName, tErr
-      exit hxtpmUpdate
-   end if
-
-   -- The download is async; begin functions will dispatch hxtpmUpdateComplete when done
-   local tPackage
-   put _fetchPackageInfo(pName) into tPackage
-   if tPackage is empty then
-      dispatch "hxtpmUpdateComplete" to tCallerTarget with pName, "Could not fetch registry info after uninstall: " & pName
-      exit hxtpmUpdate
-   end if
-
-   local tType
-   put tPackage["type"] into tType
-
-   if tType is "lcs" then
-      _installLCSBegin pName, tLatest, tPackage["versions"][tLatest], tPackage["source"], tPackage["sourceBase"], tCallerTarget, "hxtpmUpdateComplete"
-   else if tType is "lce" then
-      _installLCEBegin pName, tLatest, tPackage["versions"][tLatest], tPackage["source"], tPackage["sourceBase"], tCallerTarget, "hxtpmUpdateComplete"
-   else if tType is "lcp" then
-      _installLCPBegin pName, tLatest, tPackage["versions"][tLatest], tPackage["source"], tPackage["sourceBase"], tCallerTarget, "hxtpmUpdateComplete"
-   else if tType is "multi" then
-      _installMultiBegin pName, tLatest, tPackage["versions"][tLatest], tPackage["source"], tPackage["sourceBase"], tCallerTarget, "hxtpmUpdateComplete"
-   else
-      dispatch "hxtpmUpdateComplete" to tCallerTarget with pName, "Unknown package type: " & tType
-   end if
-end hxtpmUpdate
+-- ---------------------------------------------------------------------------
+-- Public API - what is installed
+-- ---------------------------------------------------------------------------
 
 /**
 
-Summary: Compute the hxtpm-compatible SHA-256 checksum for a package file URL.
+Summary: Return true if a package was installed by hxtpm.
 
 Parameters:
-pURL: The direct download URL of the package file.
+pName: The package name.
 
-Description:
-Downloads the file via libURLDownloadToFile and computes its SHA-256 checksum
-using exactly the same method as hxtpm's internal checksum verification - so
-the value produced here is guaranteed to match at install time.
-
-The result is delivered asynchronously via an hxtpmChecksumComplete message sent
-to the calling object:
-
-   on hxtpmChecksumComplete pURL, pChecksum, pError
-      -- pChecksum is in the form "sha256:<hex>" on success, empty on failure
-      -- pError is empty on success, or an error message on failure
-   end hxtpmChecksumComplete
-
-Use this command when authoring a new package.json to get the correct checksum
-value to put in the "checksum" field for a given version's source URL.
+Returns:
+True or false. A package installed by hand is not counted.
 
 Example:
-   hxtpmComputeChecksum "https://raw.githubusercontent.com/example/repo/main/MyLib.livecodescript"
+   if hxtpmIsInstalled("hxtsplitter") then put "installed" into field "status"
+
+*/
+function hxtpmIsInstalled pName
+   local tRecords
+   put _records() into tRecords
+   return tRecords[pName] is an array
+end hxtpmIsInstalled
+
+/**
+
+Summary: Return the installed version of a package.
+
+Parameters:
+pName: The package name.
+
+Returns:
+The version string, or empty if hxtpm has not installed the package.
+
+Example:
+   put hxtpmInstalledVersion("hxtsplitter") into tVersion
+
+*/
+function hxtpmInstalledVersion pName
+   local tRecords
+   put _records() into tRecords
+   return tRecords[pName]["version"]
+end hxtpmInstalledVersion
+
+/**
+
+Summary: Return everything hxtpm has installed.
+
+Returns:
+An array keyed by package name. Each element has version, source (the name
+of the source it came from), installed (the date, as YYYY-MM-DD), optional
+(true if the optional files were installed) and items (what was put where).
+
+Example:
+   put hxtpmInstalled() into tPackages
+   repeat for each key tName in tPackages
+      put tName && tPackages[tName]["version"] & return after field "installedList"
+   end repeat
+
+*/
+function hxtpmInstalled
+   return _records()
+end hxtpmInstalled
+
+-- ---------------------------------------------------------------------------
+-- Public API - demos and checksums
+-- ---------------------------------------------------------------------------
+
+/**
+
+Summary: Download one of a package's demo stacks and open it.
+
+Parameters:
+pName: The package name.
+pFileName: The name of the demo file, as the entry lists it.
+pSourceName: The source to look in. Leave empty to search all sources in order.
+
+Description:
+The file must have the role demo. It is downloaded, checked against its
+checksum, saved in the temporary folder and opened. Nothing is installed.
+
+hxtpmOpenDemo returns at once. The calling object is sent hxtpmDemoComplete
+with the package name, an error message (empty on success) and the file name.
+
+Example:
+   hxtpmOpenDemo "hxtsplitter", "demo.hyperxtalkscript"
+
+   on hxtpmDemoComplete pName, pError, pFileName
+      if pError is not empty then answer error pError
+   end hxtpmDemoComplete
+
+*/
+command hxtpmOpenDemo pName, pFileName, pSourceName
+   local tCaller, tEntry, tFile, tError, i
+   put the long id of the target into tCaller
+   put _findEntry(pName, pSourceName) into tEntry
+   if tEntry is not an array then
+      _tell tCaller, "hxtpmDemoComplete", pName, "No source lists " & pName, pFileName
+      exit hxtpmOpenDemo
+   end if
+   put pFileName && "is not one of the demos of" && pName into tError
+   repeat with i = 1 to the number of elements of tEntry["files"]
+      put tEntry["files"][i] into tFile
+      if tFile["name"] is pFileName and tFile["role"] is "demo" and tFile["kind"] is among the items of "script,stack" then
+         put _checkFile(tFile, tEntry["source"]) into tError
+         exit repeat
+      end if
+   end repeat
+   if tError is not empty then
+      _tell tCaller, "hxtpmDemoComplete", pName, tError, pFileName
+      exit hxtpmOpenDemo
+   end if
+
+   put tFile into sDemo
+   put pName into sDemo["package"]
+   put tCaller into sDemo["caller"]
+   unload URL tFile["url"]
+   load URL tFile["url"] with message "hxtpmDemoLoaded"
+end hxtpmOpenDemo
+
+on hxtpmDemoLoaded pURL, pStatus
+   local tDemo, tData, tFolder, tPath, tError, tThrown
+   if sDemo is not an array or pURL is not sDemo["url"] then exit hxtpmDemoLoaded
+   put sDemo into tDemo
+   put empty into sDemo
+   if pStatus is "cached" then put URL pURL into tData
+   unload URL pURL
+
+   if tData is empty then
+      put tDemo["name"] && "could not be downloaded (" & pStatus & ")" into tError
+   else if _sha256(tData) is not tDemo["sha256"] then
+      put tDemo["name"] && "does not match its checksum, so it was not opened" into tError
+   else
+      put specialFolderPath("temporary") & "/hxtpm" into tFolder
+      _ensureFolder tFolder
+      put tFolder & "/" & tDemo["package"] into tFolder
+      _ensureFolder tFolder
+      put tFolder & "/" & tDemo["name"] into tPath
+      put tData into URL ("binfile:" & tPath)
+      try
+         go stack tPath
+         set the loc of stack tPath to the screenLoc
+      catch tThrown
+         if there is a stack tPath then
+            put tDemo["name"] && "opened, but its script stopped with an error (" & line 1 of tThrown & \
+                  "). It may need" && tDemo["package"] && "to be installed." into tError
+         else
+            put tDemo["name"] && "could not be opened:" && line 1 of tThrown into tError
+         end if
+      end try
+   end if
+   _tell tDemo["caller"], "hxtpmDemoComplete", tDemo["package"], tError, tDemo["name"]
+end hxtpmDemoLoaded
+
+/**
+
+Summary: Compute the SHA-256 checksum of a file at a URL.
+
+Parameters:
+pURL: The file's download URL.
+
+Description:
+Downloads the file and hashes it in the same way the installer does. The
+gallery's own tools fill in checksums for a registry; this command is for
+checking one by hand.
+
+hxtpmComputeChecksum returns at once. The calling object is sent
+hxtpmChecksumComplete with the URL, the checksum as 64 hexadecimal digits
+(empty on failure) and an error message (empty on success).
+
+Example:
+   hxtpmComputeChecksum "https://github.com/example/repo/releases/download/v1.0.0/mylib.hyperxtalkscript"
 
    on hxtpmChecksumComplete pURL, pChecksum, pError
       if pError is not empty then
          answer error pError
       else
-         answer "Checksum for" && pURL & ":" & return & pChecksum
+         put pChecksum into field "checksum"
       end if
    end hxtpmChecksumComplete
 
 */
 command hxtpmComputeChecksum pURL
-   local tCallerTarget
-   put the long id of the target into tCallerTarget
-
-   local tTempPath
-   put revEnvironmentUserLibraries() & slash & "hxtpm-checksum-" & the seconds & ".tmp" into tTempPath
-
-   put pURL              into sPendingInstalls[pURL]["checksumURL"]
-   put tTempPath         into sPendingInstalls[pURL]["tempPath"]
-   put "checksum"        into sPendingInstalls[pURL]["type"]
-   put tCallerTarget     into sPendingInstalls[pURL]["callerTarget"]
-
-   libURLDownloadToFile pURL, tTempPath, "_hxtpmChecksumDownloadComplete"
+   put the long id of the target into sChecksums[pURL]
+   unload URL pURL
+   load URL pURL with message "hxtpmChecksumLoaded"
 end hxtpmComputeChecksum
 
-on _hxtpmChecksumDownloadComplete pURL, pStatus
-   local tState
-   put sPendingInstalls[pURL] into tState
-   delete variable sPendingInstalls[pURL]
-
-   local tTempPath, tCallerTarget
-   put tState["tempPath"]      into tTempPath
-   put tState["callerTarget"]  into tCallerTarget
-
-   if pStatus is not "downloaded" then
-      delete file tTempPath
-      dispatch "hxtpmChecksumComplete" to tCallerTarget with pURL, empty, "Download failed:" && pStatus
-      exit _hxtpmChecksumDownloadComplete
+on hxtpmChecksumLoaded pURL, pStatus
+   local tCaller, tData
+   if sChecksums[pURL] is empty then exit hxtpmChecksumLoaded
+   put sChecksums[pURL] into tCaller
+   delete variable sChecksums[pURL]
+   if pStatus is "cached" then put URL pURL into tData
+   unload URL pURL
+   if not exists(tCaller) then exit hxtpmChecksumLoaded
+   if tData is empty then
+      dispatch "hxtpmChecksumComplete" to tCaller with pURL, empty, "Download failed:" && pStatus
+   else
+      dispatch "hxtpmChecksumComplete" to tCaller with pURL, _sha256(tData), empty
    end if
-
-   -- Compute hash the same way _verifyChecksum does so the value is guaranteed
-   -- to match when used in a package.json checksum field.
-   -- Use binfile: (not file:) to avoid line-ending translation on Windows.
-   local tData, tDigest, tHex, tByte
-   put URL ("binfile:" & tTempPath) into tData
-   delete file tTempPath
-   put messageDigest(tData, "SHA-256") into tDigest
-
-   repeat with i = 1 to the length of tDigest
-      put baseConvert(charToNum(char i of tDigest), 10, 16) into tByte
-      if the length of tByte is 1 then put "0" before tByte
-      put tByte after tHex
-   end repeat
-   put toLower(tHex) into tHex
-
-   dispatch "hxtpmChecksumComplete" to tCallerTarget with pURL, "sha256:" & tHex, empty
-end _hxtpmChecksumDownloadComplete
+end hxtpmChecksumLoaded
 
 -- ---------------------------------------------------------------------------
--- Public API - packages (functions)
+-- Private: sources
 -- ---------------------------------------------------------------------------
 
-/**
-
-Summary: Return registry metadata for a package.
-
-Parameters:
-pName: The package name.
-
-Returns:
-An array with keys: name, title, description, author, license, repository,
-type, source (source name), versions. Returns empty if not found in any source.
-
-Example:
-   put hxtpmInfo("com.example.library.myutils") into tInfo
-   put tInfo["title"] into field "packageTitle"
-   put tInfo["source"] into field "packageSource"
-
-*/
-function hxtpmInfo pName
-   return _fetchPackageInfo(pName)
-end hxtpmInfo
-
-/**
-
-Summary: Return an array of packages available from a given source.
-
-Parameters:
-pSourceName (string): The name of the source to query. Pass empty to query
-all sources (first source wins on name collision).
-
-Returns:
-An array keyed by package name. Each entry contains: title, description,
-author, type, license, repository, latest (version string), versions (list),
-source (source name). Returns empty if the source index could not be fetched.
-
-Example:
-   -- Browse a specific source
-   put hxtpmAvailable("HyperXTalk Official") into tPkgs
-   repeat for each key tName in tPkgs
-      put tName && tPkgs[tName]["latest"] & return after field "packageList"
-   end repeat
-
-   -- Browse all sources (legacy / combined view)
-   put hxtpmAvailable() into tAll
-
-*/
-function hxtpmAvailable pSourceName
-   local tSources, tAll
-   put _loadSources() into tSources
-
-   repeat for each key tIdx in tSources
-      -- If a specific source was requested, skip all others
-      if pSourceName is not empty and tSources[tIdx]["name"] is not pSourceName then
-         next repeat
-      end if
-
-      local tBase, tRaw, tIndex
-      put _sourceBase(tSources[tIdx]) into tBase
-      if tBase is empty then next repeat
-
-      unload URL (tBase & "/index.json")
-      put URL (tBase & "/index.json") into tRaw
-      if the result is not empty or tRaw is empty then next repeat
-
-      put JsonImport(tRaw) into tIndex
-      if tIndex is not an array then next repeat
-
-      -- First source that lists a package name wins (only matters in all-sources mode)
-      repeat for each key tPkgName in tIndex["packages"]
-         if tAll[tPkgName] is empty then
-            put tIndex["packages"][tPkgName] into tAll[tPkgName]
-            put tSources[tIdx]["name"] into tAll[tPkgName]["source"]
-         end if
-      end repeat
-   end repeat
-
-   return tAll
-end hxtpmAvailable
-
-/**
-
-Summary: Return the available versions for a package, newest first.
-
-Parameters:
-pName: The package name.
-
-Returns:
-A line-delimited list of version strings sorted newest-first, or empty if
-the package is not found in any source.
-
-Example:
-   put hxtpmVersions("com.example.library.myutils") into tVersions
-
-*/
-function hxtpmVersions pName
-   local tPackage
-   put _fetchPackageInfo(pName) into tPackage
-   if tPackage is empty then return empty
-
-   local tVersions
-   put the keys of tPackage["versions"] into tVersions
-   sort tVersions descending
-   return tVersions
-end hxtpmVersions
-
-/**
-
-Summary: Return the latest available version of a package.
-
-Parameters:
-pName: The package name.
-
-Returns:
-The latest version string, or empty if the package is not found.
-
-Example:
-   put hxtpmLatestVersion("com.example.library.myutils") into tLatest
-
-*/
-function hxtpmLatestVersion pName
-   local tPackage
-   put _fetchPackageInfo(pName) into tPackage
-   if tPackage is empty then return empty
-   return _latestVersion(tPackage)
-end hxtpmLatestVersion
-
-/**
-
-Summary: Return true if a package is currently installed.
-
-Parameters:
-pName: The package name.
-
-Returns:
-True if the package is installed, false otherwise.
-
-Example:
-   if hxtpmIsInstalled("com.example.library.myutils") then
-      put "installed" into field "status"
-   end if
-
-*/
-function hxtpmIsInstalled pName
-   if there is a file _metaPath(pName, "lcs") then return true
-   if _findLCEMetaPath(pName) is not empty then return true
-   if there is a file _metaPath(pName, "lcp") then return true
-   if there is a file _metaPath(pName, "multi") then return true
-   return false
-end hxtpmIsInstalled
-
-/**
-
-Summary: Return the currently installed version of a package.
-
-Parameters:
-pName: The package name.
-
-Returns:
-The installed version string, or empty if the package is not installed.
-
-Example:
-   put hxtpmInstalledVersion("com.example.library.myutils") into tVersion
-
-*/
-function hxtpmInstalledVersion pName
-   local tMeta
-   put _readInstalledMeta(pName) into tMeta
-   return tMeta["version"]
-end hxtpmInstalledVersion
-
-/**
-
-Summary: Return an array describing all installed packages.
-
-Returns:
-An array keyed by package name. Each value is an array with keys: name,
-version, type, source (source name), installed (date string).
-
-Example:
-   put hxtpmInstalled() into tPackages
-   repeat for each key tName in tPackages
-      put tName && tPackages[tName]["version"] & return after field "packageList"
-   end repeat
-
-*/
-function hxtpmInstalled
-   local tResult
-
-   local tLibFolder
-   put revEnvironmentUserLibraries() into tLibFolder
-   _scanInstalledFolder tLibFolder, tResult
-
-   local tExtFolder
-   put revEnvironmentUserExtensionsPath() into tExtFolder
-   _scanInstalledFolder tExtFolder, tResult
-
-   -- Plugin metadata lives in a hidden .hxtpm subfolder inside the plugins folder
-   -- so the IDE plugin scanner (which uses files()) doesn't see it
-   local tPluginMetaFolder
-   put revEnvironmentUserPluginsPath() & slash & ".hxtpm" into tPluginMetaFolder
-   if there is a folder tPluginMetaFolder then
-      _scanInstalledFolder tPluginMetaFolder, tResult
-   end if
-
-   -- Multi-file package metadata lives in <UserLibraries>/.hxtpm/<name>/hxtpm.json.
-   -- _scanInstalledFolder only looks at subfolders, so .hxtpm is never confused
-   -- with a real package (it begins with "." and is skipped by the main scan above).
-   local tMultiMetaFolder
-   put revEnvironmentUserLibraries() & slash & ".hxtpm" into tMultiMetaFolder
-   if there is a folder tMultiMetaFolder then
-      _scanInstalledFolder tMultiMetaFolder, tResult
-   end if
-
-   return tResult
-end hxtpmInstalled
-
--- ---------------------------------------------------------------------------
--- Private: sources management
--- ---------------------------------------------------------------------------
-
--- Return the in-memory sources array, loading from disk if needed.
+-- Return the sources array, loading it from disk the first time.
 private function _loadSources
-   if sSources is an array and the number of elements of sSources > 0 then
-      return sSources
-   end if
+   if sSources is an array then return sSources
 
-   local tPath
+   local tPath, tRaw, tParsed, tSources, tSource, tThrown, i
+   put _defaultSources() into tSources
    put _sourcesFilePath() into tPath
-
    if there is a file tPath then
-      local tRaw
       put URL ("file:" & tPath) into tRaw
-      if tRaw is not empty then
-         local tParsed
-         put JsonImport(tRaw) into tParsed
-         if tParsed is an array and the number of elements of tParsed > 0 then
-            -- Ensure the official source is still element 1 and still pinned.
-            -- If someone edited the file and removed it, we add it back.
-            if tParsed[1]["name"] is not _officialSourceName() then
-               local tRepaired, tOld
-               put _defaultSources() into tRepaired
-               put 1 into tOld
-               repeat with tOld = 1 to the number of elements of tParsed
-                  if tParsed[tOld]["name"] is not _officialSourceName() then
-                     local tNext
-                     put the number of elements of tRepaired + 1 into tNext
-                     put tParsed[tOld] into tRepaired[tNext]
-                  end if
-               end repeat
-               put tRepaired into tParsed
-            end if
-            put tParsed into sSources
-            return sSources
-         end if
-      end if
+      try
+         if tRaw is not empty then put JsonImport(tRaw) into tParsed
+      catch tThrown
+         put empty into tParsed
+      end try
+      -- the official gallery is always first, at its current address, whatever
+      -- the file says. The pinned source left by hxtpm 1 pointed at a registry
+      -- in a format this version cannot read, and is dropped.
+      repeat with i = 1 to the number of elements of tParsed
+         put tParsed[i] into tSource
+         if tSource["name"] is empty or tSource["name"] is kOfficialName then next repeat
+         if tSource["pinned"] is true then next repeat
+         if tSource["url"] is empty and tSource["path"] is empty then next repeat
+         put tSource into tSources[the number of elements of tSources + 1]
+      end repeat
    end if
-
-   -- No file or unreadable: initialise with the official source only
-   put _defaultSources() into sSources
-   _saveSources
+   put tSources into sSources
    return sSources
 end _loadSources
 
--- Write the in-memory sources array to disk.
 private command _saveSources
-   local tPath
-   put _sourcesFilePath() into tPath
-
-   -- Ensure the config folder exists
-   local tDir
-   set the itemDelimiter to slash
-   put item 1 to -2 of tPath into tDir
-   set the itemDelimiter to comma
-   if there is not a folder tDir then create folder tDir
-
-   put JsonExport(sSources) into URL ("file:" & tPath)
+   _ensureFolder revEnvironmentUserLibraries()
+   _ensureFolder _dataFolder()
+   put JsonExport(sSources) into URL ("file:" & _sourcesFilePath())
 end _saveSources
 
--- Absolute path to the sources.json config file.
+private function _dataFolder
+   return revEnvironmentUserLibraries() & "/.hxtpm"
+end _dataFolder
+
 private function _sourcesFilePath
-   return revEnvironmentUserLibraries() & slash & ".hxtpm" & slash & "sources.json"
+   return _dataFolder() & "/sources.json"
 end _sourcesFilePath
 
--- The canonical name for the official pinned source.
-private function _officialSourceName
-   return "HyperXTalk Official"
-end _officialSourceName
-
--- Return the default single-element sources array (official source only).
 private function _defaultSources
-   local tSrc
-   put _officialSourceName() into tSrc[1]["name"]
-   put "https://raw.githubusercontent.com/emily-elizabeth/hxtpm/main" into tSrc[1]["url"]
-   put true into tSrc[1]["pinned"]
-   return tSrc
+   local tSources
+   put kOfficialName into tSources[1]["name"]
+   put kOfficialURL into tSources[1]["url"]
+   put true into tSources[1]["pinned"]
+   return tSources
 end _defaultSources
 
--- Return the base URL string used to construct resource URLs for a source.
--- For remote sources this is the url field; for local sources it is file:<path>.
+-- The address a source's index.json hangs from: its url, or file:<path>.
 private function _sourceBase pSource
+   local tBase
    if pSource["url"] is not empty then
-      return pSource["url"]
+      put pSource["url"] into tBase
    else if pSource["path"] is not empty then
-      -- Normalise: ensure no trailing slash
-      local tPath
-      put pSource["path"] into tPath
-      if the last char of tPath is "/" or the last char of tPath is "\" then
-         delete the last char of tPath
-      end if
-      return "file:" & tPath
+      put "file:" & pSource["path"] into tBase
    end if
-   return empty
+   repeat while the last char of tBase is "/" or the last char of tBase is "\"
+      delete the last char of tBase
+   end repeat
+   return tBase
 end _sourceBase
 
 -- ---------------------------------------------------------------------------
--- Private: registry resolution (multi-source)
+-- Private: lists
 -- ---------------------------------------------------------------------------
 
--- Search all sources in order for pName. Returns the package info array from
--- the first source that has it, with extra keys "source" (source name) and
--- "sourceBase" (base URL string) added for use by the installer.
-private function _fetchPackageInfo pName
-   local tSources
+-- Read a source's index.json. Returns the list as an array, or an error
+-- message.
+private function _readIndex pBase
+   local tURL, tRaw, tIndex, tThrown
+   if pBase is empty then return "The source has no URL or path"
+   put pBase & "/index.json" into tURL
+   if tURL begins with "file:" then
+      put URL ("binfile:" & char 6 to -1 of tURL) into tRaw
+   else
+      unload URL tURL
+      put URL tURL into tRaw
+      if the result is not empty then put empty into tRaw
+   end if
+   if tRaw is empty then
+      return "Could not read index.json from the source. Check the URL or path and try again."
+   end if
+   try
+      put JsonImport(textDecode(tRaw, "UTF-8")) into tIndex
+   catch tThrown
+      put empty into tIndex
+   end try
+   if tIndex is not an array or tIndex["entries"] is not an array then
+      return "The source's index.json is not a gallery list"
+   end if
+   if tIndex["schema"] is not kSchema then
+      return "The source's list is in a format this version of hxtpm cannot read (schema" && tIndex["schema"] & ")"
+   end if
+   return tIndex
+end _readIndex
+
+-- A source's entries, keyed by id. Kept for kListLifetime seconds.
+private function _sourceEntries pSource
+   local tName, tIndex, tEntries, tID, i
+   put pSource["name"] into tName
+   if sLists[tName]["entries"] is an array and the seconds - sLists[tName]["time"] < kListLifetime then
+      return sLists[tName]["entries"]
+   end if
+   put _readIndex(_sourceBase(pSource)) into tIndex
+   if tIndex is not an array then return empty
+   repeat with i = 1 to the number of elements of tIndex["entries"]
+      put tIndex["entries"][i]["id"] into tID
+      if _safeName(tID) then put tIndex["entries"][i] into tEntries[tID]
+   end repeat
+   put tEntries into sLists[tName]["entries"]
+   put the seconds into sLists[tName]["time"]
+   return tEntries
+end _sourceEntries
+
+-- Find a package in the named source, or in all of them in order. The entry
+-- comes back with "source" set to the name of the source that lists it.
+private function _findEntry pName, pSourceName
+   local tSources, tEntries, tEntry, i
+   if not _safeName(pName) then return empty
    put _loadSources() into tSources
-
-   repeat for each key tIdx in tSources
-      local tBase, tRaw
-      put _sourceBase(tSources[tIdx]) into tBase
-      if tBase is empty then next repeat
-
-      -- Unload any cached copy so we always get the current version from the source
-      unload URL (tBase & "/packages/" & pName & "/package.json")
-      put URL (tBase & "/packages/" & pName & "/package.json") into tRaw
-      if the result is not empty or tRaw is empty then next repeat
-
-      local tPackage
-      put JsonImport(tRaw) into tPackage
-      if tPackage is an array then
-         put tSources[tIdx]["name"] into tPackage["source"]
-         put tBase into tPackage["sourceBase"]
-         return tPackage
+   repeat with i = 1 to the number of elements of tSources
+      if pSourceName is not empty and tSources[i]["name"] is not pSourceName then next repeat
+      put _sourceEntries(tSources[i]) into tEntries
+      if tEntries[pName] is an array then
+         put tEntries[pName] into tEntry
+         put tSources[i]["name"] into tEntry["source"]
+         return tEntry
       end if
    end repeat
-
    return empty
-end _fetchPackageInfo
+end _findEntry
 
-private function _latestVersion pPackageArray
-   local tVersions
-   put the keys of pPackageArray["versions"] into tVersions
-   sort tVersions descending
-   return line 1 of tVersions
-end _latestVersion
-
--- ---------------------------------------------------------------------------
--- Private: install helpers
--- ---------------------------------------------------------------------------
-
--- Resolve a package file URL: if pFileRef is already an absolute URL or
--- file: path, use it as-is. Otherwise treat it as relative to pSourceBase.
-private function _resolveFileURL pFileRef, pSourceBase
-   if pFileRef begins with "http://" or \
-         pFileRef begins with "https://" or \
-         pFileRef begins with "file:" then
-      return pFileRef
+-- The version, files and minEngine of one release of an entry: the current
+-- one when pVersion is empty, otherwise the current one or one from history.
+private function _release pEntry, pVersion
+   local tRelease, i
+   if pVersion is empty or hxtpmCompareVersions(pVersion, pEntry["version"]) is 0 then
+      put pEntry["version"] into tRelease["version"]
+      put pEntry["files"] into tRelease["files"]
+      put pEntry["minEngine"] into tRelease["minEngine"]
+      return tRelease
    end if
-   -- Relative reference: append to source base
-   if the last char of pSourceBase is "/" then
-      return pSourceBase & pFileRef
-   else
-      return pSourceBase & "/" & pFileRef
-   end if
-end _resolveFileURL
-
--- ---------------------------------------------------------------------------
--- Private: multi-file install
--- ---------------------------------------------------------------------------
--- A "multi" package.json version entry looks like:
---   { "files": [
---       { "type": "lce", "source": "widget.lce",              "checksum": "sha256:…" },
---       { "type": "lcs", "source": "widget-engine.livecodescript", "checksum": "sha256:…" }
---   ] }
--- Files are downloaded and installed sequentially; if any step fails the
--- completion message is dispatched immediately and remaining files are skipped.
--- Installed file paths/filenames are stored in the multi-package metadata so
--- _uninstallMulti knows exactly what to remove.
--- ---------------------------------------------------------------------------
-
-private command _installMultiBegin pName, pVersion, pVersionData, pSourceName, pSourceBase, pCallerTarget, pCompletionMessage
-   local tFiles
-   put pVersionData["files"] into tFiles
-   if tFiles is not an array or the number of elements of tFiles is 0 then
-      dispatch pCompletionMessage to pCallerTarget with pName, \
-            "Multi-file package has no files defined: " & pName
-      exit _installMultiBegin
-   end if
-   -- Kick off the first file; the callback chains through the rest.
-   _installMultiNextFile pName, pVersion, tFiles, 1, pSourceName, pSourceBase, \
-         pCallerTarget, pCompletionMessage, empty
-end _installMultiBegin
-
--- Start the download for file number pIndex in pFiles. pInstalledFiles is the
--- accumulator of successfully installed files (for uninstall record-keeping).
-private command _installMultiNextFile pName, pVersion, pFiles, pIndex, pSourceName, pSourceBase, pCallerTarget, pCompletionMessage, pInstalledFiles
-   if pIndex > the number of elements of pFiles then
-      -- All files done: write overall package metadata and report success.
-      local tHxtpmBase, tMetaFolder
-      put revEnvironmentUserLibraries() & slash & ".hxtpm" into tHxtpmBase
-      put tHxtpmBase & slash & pName into tMetaFolder
-      if there is not a folder tHxtpmBase then create folder tHxtpmBase
-      if there is not a folder tMetaFolder then create folder tMetaFolder
-      local tExtra, tErr
-      put pInstalledFiles into tExtra["installedFiles"]
-      put _writeMeta(tMetaFolder, pName, pVersion, "multi", pSourceName, tExtra) into tErr
-      dispatch pCompletionMessage to pCallerTarget with pName, tErr
-      exit _installMultiNextFile
-   end if
-
-   local tFileEntry
-   put pFiles[pIndex] into tFileEntry
-   local tFileType, tFileURL, tTempPath
-   put tFileEntry["type"] into tFileType
-   put _resolveFileURL(tFileEntry["source"], pSourceBase) into tFileURL
-
-   -- Temp path location depends on type (matching the single-type installers).
-   if tFileType is "lce" then
-      put revEnvironmentUserExtensionsPath() & slash & \
-            pName & "-" & pVersion & "-" & pIndex & "-" & the seconds & ".lce" into tTempPath
-   else if tFileType is "lcp" then
-      put revEnvironmentUserPluginsPath() & slash & \
-            pName & "-" & pVersion & "-" & pIndex & "-" & the seconds & ".download" into tTempPath
-   else
-      -- lcs (and anything else treated as a plain file)
-      put revEnvironmentUserLibraries() & slash & \
-            pName & "-" & pVersion & "-" & pIndex & "-" & the seconds & ".livecodescript" into tTempPath
-   end if
-
-   put pName              into sPendingInstalls[tFileURL]["name"]
-   put pVersion           into sPendingInstalls[tFileURL]["version"]
-   put tFileEntry         into sPendingInstalls[tFileURL]["fileEntry"]
-   put pFiles             into sPendingInstalls[tFileURL]["allFiles"]
-   put pIndex             into sPendingInstalls[tFileURL]["fileIndex"]
-   put pSourceName        into sPendingInstalls[tFileURL]["sourceName"]
-   put pSourceBase        into sPendingInstalls[tFileURL]["sourceBase"]
-   put tTempPath          into sPendingInstalls[tFileURL]["tempPath"]
-   put "multi"            into sPendingInstalls[tFileURL]["type"]
-   put pInstalledFiles    into sPendingInstalls[tFileURL]["installedFiles"]
-   put pCallerTarget      into sPendingInstalls[tFileURL]["callerTarget"]
-   put pCompletionMessage into sPendingInstalls[tFileURL]["completionMessage"]
-
-   libURLDownloadToFile tFileURL, tTempPath, "_hxtpmMultiDownloadComplete"
-end _installMultiNextFile
-
-on _hxtpmMultiDownloadComplete pURL, pStatus
-   local tState
-   put sPendingInstalls[pURL] into tState
-   delete variable sPendingInstalls[pURL]
-
-   local tName, tVersion, tFileEntry, tAllFiles, tFileIndex
-   local tSourceName, tSourceBase, tTempPath, tInstalledFiles, tCallerTarget, tMsg
-   put tState["name"]              into tName
-   put tState["version"]           into tVersion
-   put tState["fileEntry"]         into tFileEntry
-   put tState["allFiles"]          into tAllFiles
-   put tState["fileIndex"]         into tFileIndex
-   put tState["sourceName"]        into tSourceName
-   put tState["sourceBase"]        into tSourceBase
-   put tState["tempPath"]          into tTempPath
-   put tState["installedFiles"]    into tInstalledFiles
-   put tState["callerTarget"]      into tCallerTarget
-   put tState["completionMessage"] into tMsg
-
-   if pStatus is not "downloaded" then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, \
-            "Download failed for file " & tFileIndex && "of" && tName & ":" && pStatus
-      exit _hxtpmMultiDownloadComplete
-   end if
-
-   -- Verify checksum for this individual file.
-   local tErr
-   put _verifyChecksum(tTempPath, tFileEntry["checksum"]) into tErr
-   if tErr is not empty then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, tErr
-      exit _hxtpmMultiDownloadComplete
-   end if
-
-   local tFileType
-   put tFileEntry["type"] into tFileType
-
-   local tInstEntry
-   put tFileType into tInstEntry["type"]
-
-   if tFileType is "lcs" then
-      -- Place in <UserLibraries>/<name>/ (same layout as a standalone lcs package).
-      local tFilename, tDestFolder, tDestPath
-      put _filenameFromURL(tFileEntry["source"]) into tFilename
-      put revEnvironmentUserLibraries() & slash & tName into tDestFolder
-      if there is not a folder tDestFolder then create folder tDestFolder
-      put tDestFolder & slash & tFilename into tDestPath
-      rename file tTempPath to tDestPath
-      if the result is not empty then
-         delete file tTempPath
-         dispatch tMsg to tCallerTarget with tName, "Could not save lcs file:" && the result
-         exit _hxtpmMultiDownloadComplete
+   repeat with i = 1 to the number of elements of pEntry["history"]
+      if hxtpmCompareVersions(pVersion, pEntry["history"][i]["version"]) is 0 then
+         return pEntry["history"][i]
       end if
-      try
-         start using stack tDestPath
-      catch tLoadErr
-         -- Not fatal: file is in place even if the IDE couldn't load it yet.
-      end try
-      put tDestPath into tInstEntry["path"]
+   end repeat
+   return empty
+end _release
 
-   else if tFileType is "lce" then
-      -- Validate then hand off to the IDE extension manager.
-      local tManifest
-      extensionValidateLCEPackage tTempPath, tManifest
-      if the result is not empty then
-         local tValErr
-         put the result into tValErr
-         delete file tTempPath
-         dispatch tMsg to tCallerTarget with tName, \
-               "LCE package validation failed for" && tName & ":" && tValErr
-         exit _hxtpmMultiDownloadComplete
+-- ---------------------------------------------------------------------------
+-- Private: install
+-- ---------------------------------------------------------------------------
+
+-- Check a request and start downloading. Everything that can be refused is
+-- refused here, before anything is fetched.
+private command _begin pName, pVersion, pSourceName, pOptional, pCaller, pMessage
+   local tEntry, tRelease, tFile, tFiles, tError, i
+
+   if hxtpmBusy() is not empty then
+      _tell pCaller, pMessage, pName, hxtpmBusy() && "is still being installed. Try again when it has finished."
+      exit _begin
+   end if
+   put empty into sJob
+
+   put _findEntry(pName, pSourceName) into tEntry
+   if tEntry is not an array then
+      if pSourceName is empty then
+         _tell pCaller, pMessage, pName, "No source lists " & pName
+      else
+         _tell pCaller, pMessage, pName, pSourceName && "does not list" && pName
       end if
-      revIDEExtensionInstall tTempPath
-      delete file tTempPath
-      -- Store the widget's internal name (from the manifest) so uninstall can pass
-      -- the correct name to revIDEExtensionUninstall, which may differ from the
-      -- hxtpm package name (e.g. "com.hyperxtalk.sprite" vs "com.hyperxtalk.spriteengine").
-      put tManifest["name"] into tInstEntry["extensionName"]
-      put revEnvironmentUserExtensionsPath() into tInstEntry["path"]
-
-   else if tFileType is "lcp" then
-      -- Rename into the plugins folder.
-      local tLCPFilename, tLCPDest
-      put _filenameFromURL(tFileEntry["source"]) into tLCPFilename
-      put revEnvironmentUserPluginsPath() & slash & tLCPFilename into tLCPDest
-      rename file tTempPath to tLCPDest
-      if the result is not empty then
-         delete file tTempPath
-         dispatch tMsg to tCallerTarget with tName, "Could not save plugin file:" && the result
-         exit _hxtpmMultiDownloadComplete
-      end if
-      put tLCPFilename into tInstEntry["filename"]
-      revIDEUpdatePlugins
-
-   else
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, \
-            "Unknown file type '" & tFileType & "' in multi-file package: " & tName
-      exit _hxtpmMultiDownloadComplete
+      exit _begin
    end if
 
-   put tInstEntry into tInstalledFiles[tFileIndex]
+   put _release(tEntry, pVersion) into tRelease
+   if tRelease is not an array then
+      _tell pCaller, pMessage, pName, "Version" && pVersion && "of" && pName && "is not listed"
+      exit _begin
+   end if
 
-   -- Chain to the next file.
-   _installMultiNextFile tName, tVersion, tAllFiles, tFileIndex + 1, tSourceName, tSourceBase, \
-         tCallerTarget, tMsg, tInstalledFiles
-end _hxtpmMultiDownloadComplete
+   if tRelease["minEngine"] is not empty and hxtpmCompareVersions(the version, tRelease["minEngine"]) < 0 then
+      _tell pCaller, pMessage, pName, tEntry["name"] && tRelease["version"] && "needs HyperXTalk" && \
+            tRelease["minEngine"] && "or later. This is" && the version & "."
+      exit _begin
+   end if
 
--- Remove all files belonging to a multi-type package, then delete the metadata folder.
-private function _uninstallMulti pName, pMeta
-   local tFiles
-   put pMeta["installedFiles"] into tFiles
+   if tEntry["package"] is not empty and not _safeName(tEntry["package"]) then
+      _tell pCaller, pMessage, pName, "Bad package name:" && tEntry["package"]
+      exit _begin
+   end if
 
-   repeat for each key tIdx in tFiles
-      local tFile, tErr
-      put tFiles[tIdx] into tFile
-
-      if tFile["type"] is "lcs" then
-         try
-            stop using stack tFile["path"]
-         catch tStopErr
-         end try
-         delete file tFile["path"]
-         if the result is not empty then
-            return "Could not remove lcs file:" && the result
-         end if
-         -- Remove the package subfolder. Use _deleteFolder rather than checking
-         -- for emptiness first - macOS may leave a .DS_Store behind which would
-         -- cause an empty-check to fail.
-         local tParent
-         set the itemDelimiter to slash
-         put item 1 to -2 of tFile["path"] into tParent
-         set the itemDelimiter to comma
-         if there is a folder tParent then
-            local tDelErr
-            put _deleteFolder(tParent) into tDelErr
-            if tDelErr is not empty then return tDelErr
-         end if
-
-      else if tFile["type"] is "lce" then
-         -- Use the widget's internal name stored at install time, not the package name.
-         local tExtName
-         if tFile["extensionName"] is not empty then
-            put tFile["extensionName"] into tExtName
-         else
-            put pName into tExtName
-         end if
-         revIDEExtensionUninstall tExtName
-
-      else if tFile["type"] is "lcp" then
-         local tPluginFile
-         put revEnvironmentUserPluginsPath() & slash & tFile["filename"] into tPluginFile
-         if there is a file tPluginFile then
-            delete file tPluginFile
-            if the result is not empty then
-               return "Could not remove plugin file:" && the result
+   repeat with i = 1 to the number of elements of tRelease["files"]
+      put tRelease["files"][i] into tFile
+      if tFile["role"] is "install" or (pOptional and tFile["role"] is "optional") then
+         put _checkFile(tFile, tEntry["source"]) into tError
+         if tError is empty then
+            put _how(tEntry, tFile) into tFile["how"]
+            if tFile["how"] is empty then
+               put tFile["name"] && "is a kind of file hxtpm cannot install (" & tFile["kind"] & ")" into tError
             end if
          end if
+         if tError is not empty then
+            _tell pCaller, pMessage, pName, tError
+            exit _begin
+         end if
+         put tFile into tFiles[the number of elements of tFiles + 1]
+      end if
+   end repeat
+   if tFiles is not an array then
+      _tell pCaller, pMessage, pName, tEntry["name"] && "has no files to install"
+      exit _begin
+   end if
+
+   put pName into sJob["name"]
+   put tRelease["version"] into sJob["version"]
+   put tEntry into sJob["entry"]
+   put tFiles into sJob["files"]
+   put pOptional into sJob["optional"]
+   put pCaller into sJob["caller"]
+   put pMessage into sJob["message"]
+   put 0 into sJob["index"]
+   put the seconds into sJob["touched"]
+   _nextDownload
+end _begin
+
+-- Why a file cannot be used, or empty if it can.
+private function _checkFile pFile, pSourceName
+   local tURL
+   if not _safeName(pFile["name"]) then
+      return "Bad file name:" && pFile["name"]
+   end if
+   if the length of pFile["sha256"] is not 64 then
+      return pFile["name"] && "has no checksum in the list, so it will not be used"
+   end if
+   put pFile["url"] into tURL
+   if the number of lines of tURL is not 1 then return pFile["name"] && "has no usable address"
+   if pSourceName is kOfficialName then
+      if not (tURL begins with "https://github.com/" or tURL begins with "https://raw.githubusercontent.com/") then
+         return pFile["name"] && "is not hosted on GitHub"
+      end if
+   else if not (tURL begins with "https://") then
+      return pFile["name"] && "is not served over https"
+   end if
+   return empty
+end _checkFile
+
+-- How a file is installed: extension, folder, plugin or library. Empty if it
+-- cannot be.
+private function _how pEntry, pFile
+   if pFile["kind"] is "extension" then return "extension"
+   if pEntry["package"] is not empty and pFile["kind"] is among the items of "script,other" then return "folder"
+   if pEntry["type"] is "plugin" and pFile["kind"] is among the items of "script,stack" then return "plugin"
+   if pFile["kind"] is "script" then return "library"
+   return empty
+end _how
+
+private command _nextDownload
+   local tURL
+   add 1 to sJob["index"]
+   put the seconds into sJob["touched"]
+   if sJob["index"] > the number of elements of sJob["files"] then
+      _place
+      exit _nextDownload
+   end if
+   put sJob["files"][sJob["index"]]["url"] into tURL
+   unload URL tURL
+   load URL tURL with message "hxtpmFileLoaded"
+end _nextDownload
+
+on hxtpmFileLoaded pURL, pStatus
+   local tFile, tData
+   if sJob is not an array then exit hxtpmFileLoaded
+   put sJob["files"][sJob["index"]] into tFile
+   if pURL is not tFile["url"] then exit hxtpmFileLoaded
+   if pStatus is "cached" then put URL pURL into tData
+   unload URL pURL
+   if tData is empty then
+      _finish tFile["name"] && "could not be downloaded (" & pStatus & ")"
+      exit hxtpmFileLoaded
+   end if
+   if _sha256(tData) is not tFile["sha256"] then
+      _finish tFile["name"] && "does not match its checksum in the list, so nothing was installed"
+      exit hxtpmFileLoaded
+   end if
+   put tData into sJob["data"][sJob["index"]]
+   _nextDownload
+end hxtpmFileLoaded
+
+-- Every file is downloaded and checked. Only now is the installed version
+-- removed and the new one put in place.
+private command _place
+   local tRecords, tName, tError, tThrown, i
+   put sJob["name"] into tName
+   put _records() into tRecords
+   if tRecords[tName] is an array then
+      _removeItems tRecords[tName]["items"]
+      put the result into tError
+      delete variable tRecords[tName]
+      _saveRecords tRecords
+      if tError is not empty then
+         _finish "The installed version could not be removed." && tError
+         exit _place
+      end if
+   end if
+
+   repeat with i = 1 to the number of elements of sJob["files"]
+      put empty into tError
+      try
+         _placeFile sJob["files"][i], sJob["data"][i]
+         put the result into tError
+      catch tThrown
+         put sJob["files"][i]["name"] & ":" && line 1 of tThrown into tError
+      end try
+      if tError is not empty then
+         -- leave nothing half installed
+         _removeItems sJob["items"]
+         _finish tError
+         exit _place
+      end if
+   end repeat
+
+   put sJob["version"] into tRecords[tName]["version"]
+   put sJob["entry"]["source"] into tRecords[tName]["source"]
+   put _today() into tRecords[tName]["installed"]
+   put (sJob["optional"] is true) into tRecords[tName]["optional"]
+   put sJob["items"] into tRecords[tName]["items"]
+   _saveRecords tRecords
+   _finish empty
+end _place
+
+-- Put one checked file where it belongs and note it in the job, so it can be
+-- removed again. Returns empty, or what went wrong.
+private command _placeFile pFile, pData
+   local tItem, tFolder, tPath, tManifest, tError
+   put pFile["name"] into tItem["file"]
+   put pFile["how"] into tItem["how"]
+
+   switch pFile["how"]
+      case "extension"
+         -- the extension manager reads the package from the Extensions folder,
+         -- and cannot read one from the system's temporary folder on macOS
+         put revEnvironmentUserExtensionsPath() into tFolder
+         _ensureFolder tFolder
+         put tFolder & "/hxtpm-" & the milliseconds & ".lce" into tPath
+         put pData into URL ("binfile:" & tPath)
+         extensionValidateLCEPackage tPath, tManifest
+         put the result into tError
+         if tError is not empty then
+            delete file tPath
+            return pFile["name"] && "is not a usable extension:" && tError
+         end if
+         revIDEExtensionInstall tPath
+         delete file tPath
+         if there is no folder (tFolder & "/" & tManifest["name"] & "." & tManifest["version"]) then
+            return "The extension manager did not install" && pFile["name"]
+         end if
+         -- the extension's own name, which need not be the package's
+         put tManifest["name"] into tItem["name"]
+         break
+
+      case "folder"
+         -- files that belong together: one folder, found by the IDE at start-up
+         put revEnvironmentUserExtensionsPath() into tFolder
+         _ensureFolder tFolder
+         put tFolder & "/" & sJob["entry"]["package"] & "." & sJob["version"] into tFolder
+         _ensureFolder tFolder
+         put pData into URL ("binfile:" & tFolder & "/" & pFile["name"])
+         if the result is not empty then return "Could not write" && pFile["name"] & ":" && the result
+         put tFolder into tItem["path"]
+         put true into sJob["restart"]
+         break
+
+      case "plugin"
+         put revEnvironmentUserPluginsPath() into tFolder
+         _ensureFolder tFolder
+         put tFolder & "/" & pFile["name"] into tPath
+         put pData into URL ("binfile:" & tPath)
+         if the result is not empty then return "Could not write" && pFile["name"] & ":" && the result
+         put tPath into tItem["path"]
+         put tItem into sJob["items"][the number of elements of sJob["items"] + 1]
          revIDEUpdatePlugins
-      end if
-   end repeat
+         return empty
 
-   -- Delete the multi-package metadata folder.
-   local tMetaFolder
-   put revEnvironmentUserLibraries() & slash & ".hxtpm" & slash & pName into tMetaFolder
-   if there is a folder tMetaFolder then
-      put _deleteFolder(tMetaFolder) into tErr
-      if tErr is not empty then return tErr
-   end if
+      case "library"
+         -- one folder per library, as the IDE's start-up loader expects
+         put revEnvironmentUserLibraries() into tFolder
+         _ensureFolder tFolder
+         put tFolder & "/" & sJob["name"] into tFolder
+         if sJob["libraries"] > 0 then put "-" & (sJob["libraries"] + 1) after tFolder
+         add 1 to sJob["libraries"]
+         _ensureFolder tFolder
+         put tFolder & "/" & pFile["name"] into tPath
+         put pData into URL ("binfile:" & tPath)
+         if the result is not empty then return "Could not write" && pFile["name"] & ":" && the result
+         put tFolder into tItem["path"]
+         put tPath into tItem["script"]
+         -- noted before loading, so a script that fails to load is still removed
+         put tItem into sJob["items"][the number of elements of sJob["items"] + 1]
+         start using stack tPath
+         return empty
 
+      default
+         return pFile["name"] && "cannot be installed"
+   end switch
+
+   put tItem into sJob["items"][the number of elements of sJob["items"] + 1]
    return empty
-end _uninstallMulti
+end _placeFile
 
-private command _installLCSBegin pName, pVersion, pVersionData, pSourceName, pSourceBase, pCallerTarget, pCompletionMessage
-   local tFileURL
-   put _resolveFileURL(pVersionData["source"], pSourceBase) into tFileURL
+-- Undo what _placeFile did, last item first. Returns empty or an error.
+private command _removeItems pItems
+   local tItem, tError, tIgnored, i
+   repeat with i = the number of elements of pItems down to 1
+      put pItems[i] into tItem
+      switch tItem["how"]
+         case "extension"
+            -- its result is not checked: the extension manager can report
+            -- harmless errors from tidying its own windows
+            revIDEExtensionUninstall tItem["name"]
+            break
+         case "library"
+            try
+               stop using stack tItem["script"]
+               delete stack tItem["script"]
+            catch tIgnored
+            end try
+            if there is a folder tItem["path"] then revDeleteFolder tItem["path"]
+            if there is a folder tItem["path"] then put "Could not remove" && tItem["path"] into tError
+            break
+         case "folder"
+            if there is a folder tItem["path"] then revDeleteFolder tItem["path"]
+            if there is a folder tItem["path"] then put "Could not remove" && tItem["path"] into tError
+            break
+         case "plugin"
+            if there is a file tItem["path"] then delete file tItem["path"]
+            if there is a file tItem["path"] then put "Could not remove" && tItem["path"] into tError
+            revIDEUpdatePlugins
+            break
+      end switch
+   end repeat
+   return tError
+end _removeItems
 
-   -- Unique temp filename avoids stale state from previous failed attempts
-   local tTempPath
-   put revEnvironmentUserLibraries() & slash & pName & "-" & pVersion & "-" & the seconds & ".livecodescript" into tTempPath
+-- End the job and tell whoever asked for it.
+private command _finish pError
+   local tJob
+   put sJob into tJob
+   put empty into sJob
+   _tell tJob["caller"], tJob["message"], tJob["name"], pError, (pError is empty and tJob["restart"] is true)
+end _finish
 
-   -- Record state so the download callback can resume the install
-   put pName              into sPendingInstalls[tFileURL]["name"]
-   put pVersion           into sPendingInstalls[tFileURL]["version"]
-   put pVersionData       into sPendingInstalls[tFileURL]["versionData"]
-   put pSourceName        into sPendingInstalls[tFileURL]["sourceName"]
-   put tTempPath          into sPendingInstalls[tFileURL]["tempPath"]
-   put "lcs"              into sPendingInstalls[tFileURL]["type"]
-   put pCallerTarget      into sPendingInstalls[tFileURL]["callerTarget"]
-   put pCompletionMessage into sPendingInstalls[tFileURL]["completionMessage"]
+private function _jobIsDead
+   return the seconds - sJob["touched"] > kJobTimeout
+end _jobIsDead
 
-   libURLDownloadToFile tFileURL, tTempPath, "_hxtpmLCSDownloadComplete"
-end _installLCSBegin
+-- Send a completion message, if the object that asked is still there.
+private command _tell pCaller, pMessage, pName, pSecond, pThird
+   if pCaller is empty or not exists(pCaller) then exit _tell
+   dispatch pMessage to pCaller with pName, pSecond, pThird
+end _tell
 
-on _hxtpmLCSDownloadComplete pURL, pStatus
-   local tState
-   put sPendingInstalls[pURL] into tState
-   delete variable sPendingInstalls[pURL]
+-- ---------------------------------------------------------------------------
+-- Private: the record of what is installed
+-- ---------------------------------------------------------------------------
 
-   local tName, tVersion, tVersionData, tSourceName, tTempPath, tCallerTarget, tMsg
-   put tState["name"]              into tName
-   put tState["version"]           into tVersion
-   put tState["versionData"]       into tVersionData
-   put tState["sourceName"]        into tSourceName
-   put tState["tempPath"]          into tTempPath
-   put tState["callerTarget"]      into tCallerTarget
-   put tState["completionMessage"] into tMsg
+private function _recordsFilePath
+   return _dataFolder() & "/installed.json"
+end _recordsFilePath
 
-   if pStatus is not "downloaded" then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, "Download failed for" && tName & ":" && pStatus
-      exit _hxtpmLCSDownloadComplete
-   end if
-
-   -- Verify checksum
-   local tErr
-   put _verifyChecksum(tTempPath, tVersionData["checksum"]) into tErr
-   if tErr is not empty then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, tErr
-      exit _hxtpmLCSDownloadComplete
-   end if
-
-   -- Create the package subfolder
-   local tFileURL, tFilename, tDestFolder, tDestPath
-   put tVersionData["source"] into tFileURL
-   put _filenameFromURL(tFileURL) into tFilename
-   put revEnvironmentUserLibraries() & slash & tName into tDestFolder
-   create folder tDestFolder
-   if the result is not empty then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, "Could not create package folder:" && the result
-      exit _hxtpmLCSDownloadComplete
-   end if
-
-   -- Move downloaded file into the package folder
-   put tDestFolder & slash & tFilename into tDestPath
-   rename file tTempPath to tDestPath
-   if the result is not empty then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, "Could not save package file:" && the result
-      exit _hxtpmLCSDownloadComplete
-   end if
-
-   -- Write hxtpm metadata (includes source so updates hit the right repo)
-   put _writeMeta(tDestFolder, tName, tVersion, "lcs", tSourceName) into tErr
-   if tErr is not empty then
-      dispatch tMsg to tCallerTarget with tName, tErr
-      exit _hxtpmLCSDownloadComplete
-   end if
-
-   -- Load the library immediately
+private function _records
+   local tRaw, tRecords, tThrown
+   if there is no file _recordsFilePath() then return empty
+   put URL ("binfile:" & _recordsFilePath()) into tRaw
+   if tRaw is empty then return empty
    try
-      start using stack tDestPath
-   catch tError
-      dispatch tMsg to tCallerTarget with tName, "Package installed but failed to load:" && tError
-      exit _hxtpmLCSDownloadComplete
+      put JsonImport(textDecode(tRaw, "UTF-8")) into tRecords
+   catch tThrown
+      put empty into tRecords
    end try
+   return tRecords
+end _records
 
-   dispatch tMsg to tCallerTarget with tName, empty
-end _hxtpmLCSDownloadComplete
-
-private command _installLCEBegin pName, pVersion, pVersionData, pSourceName, pSourceBase, pCallerTarget, pCompletionMessage
-   local tFileURL
-   put _resolveFileURL(pVersionData["source"], pSourceBase) into tFileURL
-
-   -- Temp file must be in the Extensions folder: extensionValidateLCEPackage
-   -- uses revZipOpenArchive internally and cannot read from macOS-managed
-   -- TemporaryItems paths. Unique name avoids stale extension manager cache entries
-   -- (revIDEExtensionInstall caches by download_package_path).
-   local tTempPath
-   put revEnvironmentUserExtensionsPath() & slash & pName & "-" & pVersion & "-" & the seconds & ".lce" into tTempPath
-
-   -- Record state so the download callback can resume the install
-   put pName              into sPendingInstalls[tFileURL]["name"]
-   put pVersion           into sPendingInstalls[tFileURL]["version"]
-   put pVersionData       into sPendingInstalls[tFileURL]["versionData"]
-   put pSourceName        into sPendingInstalls[tFileURL]["sourceName"]
-   put tTempPath          into sPendingInstalls[tFileURL]["tempPath"]
-   put "lce"              into sPendingInstalls[tFileURL]["type"]
-   put pCallerTarget      into sPendingInstalls[tFileURL]["callerTarget"]
-   put pCompletionMessage into sPendingInstalls[tFileURL]["completionMessage"]
-
-   libURLDownloadToFile tFileURL, tTempPath, "_hxtpmLCEDownloadComplete"
-end _installLCEBegin
-
-on _hxtpmLCEDownloadComplete pURL, pStatus
-   local tState
-   put sPendingInstalls[pURL] into tState
-   delete variable sPendingInstalls[pURL]
-
-   local tName, tVersion, tVersionData, tSourceName, tTempPath, tCallerTarget, tMsg
-   put tState["name"]              into tName
-   put tState["version"]       into tVersion
-   put tState["versionData"]   into tVersionData
-   put tState["sourceName"]        into tSourceName
-   put tState["tempPath"]          into tTempPath
-   put tState["callerTarget"]      into tCallerTarget
-   put tState["completionMessage"] into tMsg
-
-   if pStatus is not "downloaded" then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, "Download failed for" && tName & ":" && pStatus
-      exit _hxtpmLCEDownloadComplete
+-- Written by hand, with every value as text: JsonExport would turn a version
+-- such as 1.10 into the number 1.1.
+private command _saveRecords pRecords
+   local tOut, tName, tRecord, tItems, tItem, tKey, i
+   _ensureFolder revEnvironmentUserLibraries()
+   _ensureFolder _dataFolder()
+   if pRecords is not an array or the number of elements of pRecords is 0 then
+      if there is a file _recordsFilePath() then delete file _recordsFilePath()
+      exit _saveRecords
    end if
 
-   -- Verify checksum before handing off to the IDE
-   local tErr
-   put _verifyChecksum(tTempPath, tVersionData["checksum"]) into tErr
-   if tErr is not empty then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, tErr
-      exit _hxtpmLCEDownloadComplete
-   end if
-
-   -- Validate the package structure before handing off to the IDE.
-   -- revIDEExtensionInstall swallows the real error (shows a dialog with no detail);
-   -- calling extensionValidateLCEPackage directly lets us surface the actual reason.
-   local tManifest
-   extensionValidateLCEPackage tTempPath, tManifest
-   if the result is not empty then
-      local tValidateErr
-      put the result into tValidateErr
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, "LCE package validation failed for" && tName & ":" && tValidateErr
-      exit _hxtpmLCEDownloadComplete
-   end if
-
-   -- Delegate to the IDE extension manager.
-   -- revIDEExtensionInstall extracts the .lce zip, copies the .lci interface
-   -- file to the interfaces folder, then calls 'load extension from file' on
-   -- the compiled module - no IDE restart required.
-   revIDEExtensionInstall tTempPath
-   delete file tTempPath
-
-   -- Confirm success by checking for the versioned extension folder the IDE
-   -- creates at <userExtensions>/<name>.<version>/
-   local tExtFolder
-   put revEnvironmentUserExtensionsPath() & slash & tName & "." & tVersion into tExtFolder
-   if there is not a folder tExtFolder then
-      dispatch tMsg to tCallerTarget with tName, "Extension install failed. Check the Extension Manager for details."
-      exit _hxtpmLCEDownloadComplete
-   end if
-
-   -- Write hxtpm metadata into the installed extension folder
-   put _writeMeta(tExtFolder, tName, tVersion, "lce", tSourceName) into tErr
-   if tErr is not empty then
-      dispatch tMsg to tCallerTarget with tName, tErr
-      exit _hxtpmLCEDownloadComplete
-   end if
-
-   dispatch tMsg to tCallerTarget with tName, empty
-end _hxtpmLCEDownloadComplete
-
-private command _installLCPBegin pName, pVersion, pVersionData, pSourceName, pSourceBase, pCallerTarget, pCompletionMessage
-   local tFileURL
-   put _resolveFileURL(pVersionData["source"], pSourceBase) into tFileURL
-
-   -- Derive the final filename from the source URL so the plugin stack has its
-   -- original name when placed in the plugins folder
-   local tFilename
-   put _filenameFromURL(pVersionData["source"]) into tFilename
-
-   -- Temp file sits in the plugins folder so the final rename stays on the
-   -- same filesystem (avoids cross-device rename errors)
-   local tTempPath
-   put revEnvironmentUserPluginsPath() & slash & pName & "-" & pVersion & "-" & the seconds & ".download" into tTempPath
-
-   -- Record state so the download callback can resume the install
-   put pName              into sPendingInstalls[tFileURL]["name"]
-   put pVersion           into sPendingInstalls[tFileURL]["version"]
-   put pVersionData       into sPendingInstalls[tFileURL]["versionData"]
-   put pSourceName        into sPendingInstalls[tFileURL]["sourceName"]
-   put tTempPath          into sPendingInstalls[tFileURL]["tempPath"]
-   put "lcp"              into sPendingInstalls[tFileURL]["type"]
-   put tFilename          into sPendingInstalls[tFileURL]["filename"]
-   put pCallerTarget      into sPendingInstalls[tFileURL]["callerTarget"]
-   put pCompletionMessage into sPendingInstalls[tFileURL]["completionMessage"]
-
-   libURLDownloadToFile tFileURL, tTempPath, "_hxtpmLCPDownloadComplete"
-end _installLCPBegin
-
-on _hxtpmLCPDownloadComplete pURL, pStatus
-   local tState
-   put sPendingInstalls[pURL] into tState
-   delete variable sPendingInstalls[pURL]
-
-   local tName, tVersion, tVersionData, tSourceName, tTempPath, tFilename, tCallerTarget, tMsg
-   put tState["name"]              into tName
-   put tState["version"]           into tVersion
-   put tState["versionData"]       into tVersionData
-   put tState["sourceName"]        into tSourceName
-   put tState["tempPath"]          into tTempPath
-   put tState["filename"]          into tFilename
-   put tState["callerTarget"]      into tCallerTarget
-   put tState["completionMessage"] into tMsg
-
-   if pStatus is not "downloaded" then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, "Download failed for" && tName & ":" && pStatus
-      exit _hxtpmLCPDownloadComplete
-   end if
-
-   -- Verify checksum
-   local tErr
-   put _verifyChecksum(tTempPath, tVersionData["checksum"]) into tErr
-   if tErr is not empty then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, tErr
-      exit _hxtpmLCPDownloadComplete
-   end if
-
-   -- Move the plugin file to its final name in the plugins folder.
-   -- The temp file is already in the plugins folder so this is an in-place rename.
-   local tDestPath
-   put revEnvironmentUserPluginsPath() & slash & tFilename into tDestPath
-   rename file tTempPath to tDestPath
-   if the result is not empty then
-      delete file tTempPath
-      dispatch tMsg to tCallerTarget with tName, "Could not save plugin file:" && the result
-      exit _hxtpmLCPDownloadComplete
-   end if
-
-   -- Create .hxtpm/<name> metadata folder (create parent first if needed)
-   local tHxtpmFolder, tMetaFolder
-   put revEnvironmentUserPluginsPath() & slash & ".hxtpm" into tHxtpmFolder
-   put tHxtpmFolder & slash & tName into tMetaFolder
-   if there is not a folder tHxtpmFolder then
-      create folder tHxtpmFolder
-      if the result is not empty then
-         delete file tDestPath
-         dispatch tMsg to tCallerTarget with tName, "Could not create plugin metadata folder:" && the result
-         exit _hxtpmLCPDownloadComplete
-      end if
-   end if
-   create folder tMetaFolder
-   if the result is not empty then
-      delete file tDestPath
-      dispatch tMsg to tCallerTarget with tName, "Could not create plugin metadata folder:" && the result
-      exit _hxtpmLCPDownloadComplete
-   end if
-
-   -- Write hxtpm metadata; store filename so uninstall knows which file to remove
-   local tExtra
-   put tFilename into tExtra["filename"]
-   put _writeMeta(tMetaFolder, tName, tVersion, "lcp", tSourceName, tExtra) into tErr
-   if tErr is not empty then
-      dispatch tMsg to tCallerTarget with tName, tErr
-      exit _hxtpmLCPDownloadComplete
-   end if
-
-   -- Refresh the IDE plugin registry so the plugin is visible immediately
-   revIDEUpdatePlugins
-
-   dispatch tMsg to tCallerTarget with tName, empty
-end _hxtpmLCPDownloadComplete
-
-private function _uninstallLCP pName
-   -- Read metadata to find which file to remove
-   local tMetaPath, tMeta
-   put _metaPath(pName, "lcp") into tMetaPath
-   if there is a file tMetaPath then
-      put JsonImport(URL ("file:" & tMetaPath)) into tMeta
-   end if
-
-   -- Remove the plugin stack file from the plugins folder
-   if tMeta["filename"] is not empty then
-      local tPluginFile
-      put revEnvironmentUserPluginsPath() & slash & tMeta["filename"] into tPluginFile
-      if there is a file tPluginFile then
-         delete file tPluginFile
-         if the result is not empty then
-            return "Could not remove plugin file:" && the result
-         end if
-      end if
-   end if
-
-   -- Remove the per-package metadata subfolder
-   local tMetaFolder
-   put revEnvironmentUserPluginsPath() & slash & ".hxtpm" & slash & pName into tMetaFolder
-   if there is a folder tMetaFolder then
-      local tErr
-      put _deleteFolder(tMetaFolder) into tErr
-      if tErr is not empty then return tErr
-   end if
-
-   -- Refresh the IDE plugin registry
-   revIDEUpdatePlugins
-
-   return empty
-end _uninstallLCP
-
-private function _uninstallLCS pName
-   local tFolder
-   put revEnvironmentUserLibraries() & slash & pName into tFolder
-
-   -- Stop using the library before removing files
-   repeat for each line tFile in files(tFolder)
-      if tFile ends with ".livecodescript" then
-         try
-            stop using stack (tFolder & slash & tFile)
-         catch tError
-            -- Not fatal - the file will still be removed
-         end try
-         exit repeat
-      end if
-   end repeat
-
-   -- Remove the package folder
-   local tErr
-   put _deleteFolder(tFolder) into tErr
-   if tErr is not empty then
-      return "Could not remove package folder:" && tErr
-   end if
-
-   return empty
-end _uninstallLCS
-
-private function _uninstallLCE pName
-   -- Delegate to the IDE extension manager which handles unloading the
-   -- compiled module and removing the entire versioned extension folder.
-   -- We do not check the result directly: revIDEExtensionUninstall can
-   -- return non-fatal internal errors (e.g. 2205 from IDE UI cleanup) even
-   -- when the extension was removed successfully. Instead, confirm success
-   -- by checking that the versioned extension folder no longer exists.
-   local tMetaPath, tExtFolder
-   put _findLCEMetaPath(pName) into tMetaPath
-   if tMetaPath is not empty then
-      set the itemdel to slash
-      put the item 1 to -2 of tMetaPath into tExtFolder
-   end if
-
-   revIDEExtensionUninstall pName
-
-   -- If we could locate the folder before, confirm it is gone now
-   if tExtFolder is not empty and there is a folder tExtFolder then
-      return "Extension uninstall failed: folder still present after uninstall"
-   end if
-   return empty
-end _uninstallLCE
-
--- Locate the hxtpm.json file for an installed LCE package.
--- The IDE extension manager installs to <userExtensions>/<name>.<version>/
--- so we scan for any subfolder of that form that contains hxtpm.json.
-private function _findLCEMetaPath pName
-   local tExtFolder
-   put revEnvironmentUserExtensionsPath() into tExtFolder
-   repeat for each line tSub in folders(tExtFolder)
-      if tSub begins with pName & "." then
-         local tMeta
-         put tExtFolder & slash & tSub & slash & "hxtpm.json" into tMeta
-         if there is a file tMeta then return tMeta
-      end if
-   end repeat
-   return empty
-end _findLCEMetaPath
-
--- ---------------------------------------------------------------------------
--- Private: metadata
--- ---------------------------------------------------------------------------
-
-private function _metaPath pName, pType
-   if pType is "lcs" then
-      return revEnvironmentUserLibraries() & slash & pName & slash & "hxtpm.json"
-   else if pType is "lcp" then
-      -- Plugin metadata lives in a hidden .hxtpm subfolder inside the plugins
-      -- folder so the IDE plugin scanner (which uses files()) never sees it.
-      return revEnvironmentUserPluginsPath() & slash & ".hxtpm" & slash & pName & slash & "hxtpm.json"
-   else if pType is "multi" then
-      -- Multi-file package metadata lives in <UserLibraries>/.hxtpm/<name>/hxtpm.json.
-      return revEnvironmentUserLibraries() & slash & ".hxtpm" & slash & pName & slash & "hxtpm.json"
-   end if
-   return revEnvironmentUserExtensionsPath() & slash & pName & slash & "hxtpm.json"
-end _metaPath
-
-private function _readInstalledMeta pName
-   local tPath
-   put _metaPath(pName, "lcs") into tPath
-   if there is not a file tPath then
-      put _findLCEMetaPath(pName) into tPath
-   end if
-   if there is not a file tPath then
-      put _metaPath(pName, "lcp") into tPath
-   end if
-   if there is not a file tPath then
-      put _metaPath(pName, "multi") into tPath
-   end if
-   if there is not a file tPath then return empty
-   return JsonImport(URL ("file:" & tPath))
-end _readInstalledMeta
-
--- pExtra is an optional array of additional key-value pairs to include in the
--- written metadata (e.g. ["filename": "MyPlugin.rev"] for lcp packages).
-private function _writeMeta pFolder, pName, pVersion, pType, pSourceName, pExtra
-   local tMeta
-   put pName       into tMeta["name"]
-   put pVersion    into tMeta["version"]
-   put pType       into tMeta["type"]
-   put pSourceName into tMeta["source"]
-   put the short date into tMeta["installed"]
-
-   if pExtra is an array then
-      repeat for each key tKey in pExtra
-         put pExtra[tKey] into tMeta[tKey]
+   repeat for each key tName in pRecords
+      put pRecords[tName] into tRecord
+      put empty into tItems
+      repeat with i = 1 to the number of elements of tRecord["items"]
+         put empty into tItem
+         repeat for each key tKey in tRecord["items"][i]
+            put _json(tKey) & ":" & _json(tRecord["items"][i][tKey]) & comma after tItem
+         end repeat
+         delete the last char of tItem
+         put "{" & tItem & "}," after tItems
       end repeat
-   end if
-
-   put JsonExport(tMeta) into URL ("file:" & pFolder & slash & "hxtpm.json")
-   if the result is not empty then
-      return "Could not write package metadata:" && the result
-   end if
-   return empty
-end _writeMeta
-
-private command _scanInstalledFolder pFolder, @xResult
-   repeat for each line tSubfolder in folders(pFolder)
-      if tSubfolder begins with "." then next repeat
-      local tMetaPath
-      put pFolder & slash & tSubfolder & slash & "hxtpm.json" into tMetaPath
-      if there is a file tMetaPath then
-         local tMeta
-         put JsonImport(URL ("file:" & tMetaPath)) into tMeta
-         if tMeta["name"] is not empty then
-            put tMeta into xResult[tMeta["name"]]
-         end if
-      end if
+      delete the last char of tItems
+      put _json(tName) & ":{" & \
+            _json("version") & ":" & _json(tRecord["version"]) & comma & \
+            _json("source") & ":" & _json(tRecord["source"]) & comma & \
+            _json("installed") & ":" & _json(tRecord["installed"]) & comma & \
+            _json("optional") & ":" & (tRecord["optional"] is true) & comma & \
+            _json("items") & ":[" & tItems & "]}," & return after tOut
    end repeat
-end _scanInstalledFolder
+   delete char -2 to -1 of tOut
+   put textEncode("{" & return & tOut & return & "}" & return, "UTF-8") into URL ("binfile:" & _recordsFilePath())
+end _saveRecords
 
 -- ---------------------------------------------------------------------------
 -- Private: utilities
 -- ---------------------------------------------------------------------------
 
-private function _verifyChecksum pFilePath, pExpected
-   if pExpected is empty or pExpected begins with "sha256:placeholder" then
-      return empty -- no checksum to verify
-   end if
+private function _json pText
+   replace "\" with "\\" in pText
+   replace quote with "\" & quote in pText
+   replace return with "\n" in pText
+   replace tab with "\t" in pText
+   return quote & pText & quote
+end _json
 
-   -- Use binfile: (not file:) to avoid line-ending translation on Windows.
-   local tData, tDigest, tHex, tByte
-   put URL ("binfile:" & pFilePath) into tData
-   put messageDigest(tData, "SHA-256") into tDigest
+private function _sha256 pData
+   local tHex
+   get binaryDecode("H*", messageDigest(pData, "SHA-256"), tHex)
+   return toLower(tHex)
+end _sha256
 
-   repeat with i = 1 to the length of tDigest
-      put baseConvert(charToNum(char i of tDigest), 10, 16) into tByte
-      if the length of tByte is 1 then put "0" before tByte
-      put tByte after tHex
+-- True for a name that is safe to use as part of a path.
+private function _safeName pName
+   if pName is empty or the number of lines of pName > 1 then return false
+   if pName contains "/" or pName contains "\" or pName begins with "." then return false
+   return true
+end _safeName
+
+-- The number a version part starts with; what follows it goes into rRest.
+private function _versionPart pPart, @rRest
+   local tNumber
+   put 0 into tNumber
+   repeat while pPart is not empty and char 1 of pPart is in "0123456789"
+      put tNumber * 10 + char 1 of pPart into tNumber
+      delete char 1 of pPart
    end repeat
+   put pPart into rRest
+   return tNumber
+end _versionPart
 
-   -- Normalise to lowercase for comparison - baseConvert returns uppercase,
-   -- but stored checksums are conventionally lowercase (e.g. from shasum -a 256).
-   put toLower(tHex) into tHex
-   if ("sha256:" & tHex) is not toLower(pExpected) then
-      return "Checksum mismatch: expected" && pExpected & ", got sha256:" & tHex
-   end if
-   return empty
-end _verifyChecksum
+private function _today
+   local tDate
+   put the seconds into tDate
+   convert tDate to dateItems
+   return format("%04d-%02d-%02d", item 1 of tDate, item 2 of tDate, item 3 of tDate)
+end _today
 
-private function _filenameFromURL pURL
-   local tSaved, tResult
-   put the itemDel into tSaved
-   set the itemDel to "/"
-   put the last item of pURL into tResult
-   set the itemDel to tSaved
-   return tResult
-end _filenameFromURL
-
--- Recursively delete a folder and all its contents.
-private function _deleteFolder pFolder
-   repeat for each line tFile in files(pFolder)
-      delete file (pFolder & slash & tFile)
-      if the result is not empty then
-         return "Could not delete file" && tFile & ":" && the result
-      end if
-   end repeat
-
-   repeat for each line tSub in folders(pFolder)
-      if tSub is "." or tSub is ".." then next repeat
-      local tErr
-      put _deleteFolder(pFolder & slash & tSub) into tErr
-      if tErr is not empty then return tErr
-   end repeat
-
-   delete folder pFolder
-   if the result is not empty then
-      return "Could not delete folder" && pFolder & ":" && the result
-   end if
-   return empty
-end _deleteFolder
+private command _ensureFolder pFolder
+   if there is no folder pFolder then create folder pFolder
+end _ensureFolder
