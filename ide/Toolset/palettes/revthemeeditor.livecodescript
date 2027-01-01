@@ -91,6 +91,8 @@ private function keyLabel pKey
          return "Shadow"
       case "focusColor"
          return "Focus ring"
+      case "frameColor"
+         return "Single window"
    end switch
    return pKey
 end keyLabel
@@ -327,7 +329,7 @@ private command showScheme
          put sExplicit[tKey] into tValue
       else if tTheme[tKey] is not empty then
          put tTheme[tKey] && "(derived)" into tValue
-      else if tKey is among the items of "hiliteTextColor,linkColor,topColor,bottomColor,shadowColor" then
+      else if tKey is among the items of "hiliteTextColor,linkColor,topColor,bottomColor,shadowColor,frameColor" then
          put "automatic" into tValue
       else
          put "system colour" into tValue
@@ -347,6 +349,8 @@ private command showScheme
 
    -- the window previews the colours whichever appearance the system is in
    try
+      -- without the colours only the IDE uses, which the engine does not know
+      put revIDESchemeEngineTheme(tTheme) into tTheme
       do "set the lightTheme of me to tTheme"
       do "set the darkTheme of me to tTheme"
    catch tError

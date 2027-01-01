@@ -317,7 +317,17 @@ end mainstackChanged
 
 on moveStack pLeft, pTop
    local tMenuBar
-   if the platform is "MacOS" then -- prevent stack getting stuck under menu bar
+   # Not in the Docked Layout: there the layout itself keeps a stack's
+   # title bar clear of the toolbar, once the move is over and without the
+   # 20 pixel step (revIDEDockFrameKeepInWell); and its frame window
+   # (EXPERIMENT), which has the toolbar inside it, must never be pushed down.
+   local tDocked, tError
+   try
+      put revIDEDockIsOn() into tDocked
+   catch tError
+      put false into tDocked
+   end try
+   if the platform is "MacOS" and tDocked is not true then -- prevent stack getting stuck under menu bar
       put revIDEPaletteToStackName("menubar") into tMenuBar
       if pTop < the bottom of stack tMenuBar and the right of stack revTargetStack() < the right of stack tMenuBar + 5 then
          set the top of stack revTargetStack() to the bottom of stack tMenuBar + 20

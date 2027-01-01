@@ -247,6 +247,13 @@ function revMenuBarRecentFiles
 end revMenuBarRecentFiles
 
 on moveStack
+   # EXPERIMENT (single window): the toolbar is carried by the frame. It
+   # must not be put back, nor the panes laid out, while the frame is being
+   # dragged: the frame does both once it has been dropped.
+   if revIDEDockFrameRect() is not empty then
+      revIDEDockFrameToolbarMoved
+      exit moveStack
+   end if
    if the platform is "MacOS" then
       local tScreenRect
       put revIDEStackScreenRect(the short name of this stack, true) into tScreenRect
@@ -2197,6 +2204,13 @@ private function revMenubarViewMenu pContext
    put "!i:slider.horizontal.below.square.and.square.filled " before line -1 of tView  -- added RK 7.4.26
    put toggleMenuItem("Docked Layout", revIDEDockIsOn()) & cr after tView
    put "!i:rectangle.split.3x1 " before line -1 of tView
+   # EXPERIMENT: the docked layout in one frame window (macOS).
+   if revIDEDockFrameAvailable() then
+      put toggleMenuItem("Single Window (Experimental)", revIDEDockFrameIsOn()) & cr after tView
+      if revIDEDockFrameIsOn() then
+         put toggleMenuItem("Hide Single Window Background", revIDEDockFrameIsHidden()) & cr after tView
+      end if
+   end if
    put "-" & return after tView
    put toggleMenuItem("Rulers", the mode of stack "revRulersH" is not 0) & cr after tView
    put "!i:ruler " before line -1 of tView  -- added RK 7.4.26
@@ -3436,6 +3450,12 @@ on revMenubarViewMenuPick pWhich
          break
       case "Docked Layout"
          revIDEDockToggle
+         break
+      case "Single Window (Experimental)"
+         revIDEDockToggleFrame
+         break
+      case "Hide Single Window Background"
+         revIDEDockToggleFrameHidden
          break
    end switch
 end revMenubarViewMenuPick

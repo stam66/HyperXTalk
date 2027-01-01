@@ -2485,8 +2485,37 @@ function revIDESchemeInterfaceTheme pName
    if pName is empty or pName is "default" then return empty
    put revIDESchemeFile(pName) into tFile
    if tFile is empty then return empty
-   return revIDESchemeInterfaceThemeFromText(URL ("file:" & tFile))
+   return revIDESchemeEngineTheme(revIDESchemeInterfaceThemeFromText(URL ("file:" & tFile)))
 end revIDESchemeInterfaceTheme
+
+/**
+The interface colours of a scheme that only the IDE uses
+
+Returns (String): The keys, comma-separated. They are set in a scheme file by
+"interface" lines as the others are, and listed by revIDESchemeInterfaceKeys,
+but are not part of the lightTheme and darkTheme properties.
+
+frameColor is the background of the single window (EXPERIMENT) that the
+Docked Layout can be put in.
+**/
+function revIDESchemeIDEOnlyKeys
+   return "frameColor"
+end revIDESchemeIDEOnlyKeys
+
+/**
+A theme as the engine's lightTheme and darkTheme properties take it
+
+pTheme (Array): Interface colours, as revIDESchemeInterfaceThemeFromText returns
+Returns (Array): The same without the colours only the IDE uses
+**/
+function revIDESchemeEngineTheme pTheme
+   local tKey
+   if pTheme is not an array then return pTheme
+   repeat for each item tKey in revIDESchemeIDEOnlyKeys()
+      delete variable pTheme[tKey]
+   end repeat
+   return pTheme
+end revIDESchemeEngineTheme
 
 /**
 The keys of the interface colours a scheme can set
@@ -2496,7 +2525,7 @@ shows them
 **/
 function revIDESchemeInterfaceKeys
    return "foregroundColor,backgroundColor,fieldColor,hiliteColor,hiliteTextColor,borderColor," & \
-         "linkColor,topColor,bottomColor,shadowColor,focusColor"
+         "linkColor,topColor,bottomColor,shadowColor,focusColor," & revIDESchemeIDEOnlyKeys()
 end revIDESchemeInterfaceKeys
 
 /**
@@ -2565,6 +2594,17 @@ function revIDESchemeInterfaceThemeFromText pText
    __schemeDeriveDistinct tTheme, "borderColor", tAgainst, 1.3, \
          tEditor["foldingbackground"] & return & tEditor["gutterforeground"] & return & \
          tEditor["foldingforeground"] & return & tIdentifier
+   
+   # The single window's background, where the scheme does not set it: the
+   # window background taken a little towards black, so that the panes and
+   # the toolbar stand out from it.
+   if tTheme["frameColor"] is empty and tTheme["backgroundColor"] is not empty then
+      local tIndex, tFrame
+      repeat with tIndex = 1 to 3
+         put round(item tIndex of tTheme["backgroundColor"] * 0.82) into item tIndex of tFrame
+      end repeat
+      put tFrame into tTheme["frameColor"]
+   end if
    return tTheme
 end revIDESchemeInterfaceThemeFromText
 
@@ -2774,6 +2814,19 @@ end revIDESetStackThemeProperty
 # The IDE's themes, as applied by revIDEApplyThemePreference: sIDEThemes["light"]
 # and sIDEThemes["dark"] are each an array of interface colours, or empty.
 local sIDEThemes
+# The colours of those themes that only the IDE uses (see
+# revIDESchemeIDEOnlyKeys), in the same way: sIDEOnlyColors["dark"]["frameColor"].
+local sIDEOnlyColors
+
+/**
+The background colour of the single window of the Docked Layout (EXPERIMENT)
+
+Returns (String): The frameColor of the IDE theme chosen for the current
+appearance, or empty if there is no IDE theme or it gives none
+**/
+function revIDEFrameColor
+   return sIDEOnlyColors[the systemAppearance]["frameColor"]
+end revIDEFrameColor
 
 # A colour pPercent of the way from pFrom to pTo.
 private function __ideThemeMix pFrom, pTo, pPercent
@@ -2894,9 +2947,23 @@ the stack. "default" leaves the IDE with the system colours. The properties are
 set through "do" so this library still runs on engines that do not have them.
 **/
 command revIDEApplyThemePreference
-   local tLight, tDark, tError
+   local tLight, tDark, tError, tSlot, tFile, tFull, tKey
    put revIDESchemeInterfaceTheme(revIDEGetPreference("cIDEThemeLight")) into tLight
    put revIDESchemeInterfaceTheme(revIDEGetPreference("cIDEThemeDark")) into tDark
+   # The colours only the IDE uses do not go to the engine: kept here.
+   put empty into sIDEOnlyColors
+   repeat for each item tSlot in "light,dark"
+      if tSlot is "light" then
+         put revIDESchemeFile(revIDEGetPreference("cIDEThemeLight")) into tFile
+      else
+         put revIDESchemeFile(revIDEGetPreference("cIDEThemeDark")) into tFile
+      end if
+      if tFile is empty then next repeat
+      put revIDESchemeInterfaceThemeFromText(URL ("file:" & tFile)) into tFull
+      repeat for each item tKey in revIDESchemeIDEOnlyKeys()
+         put tFull[tKey] into sIDEOnlyColors[tSlot][tKey]
+      end repeat
+   end repeat
    try
       do "set the lightTheme to tLight"
       do "set the darkTheme to tDark"
@@ -7918,6 +7985,12 @@ Returns: The screenRect of the screen the stack is on
 */
 function revIDEStackScreenRect pStackName, pWorking
    local tRect
+   # EXPERIMENT (Docked Layout in one frame window): the toolbar and the
+   # panes fill the frame window instead of the screen.
+   if pWorking is true and pStackName is "revMenuBar" then
+      put revIDEDockFrameLayoutRect() into tRect
+      if tRect is not empty then return tRect
+   end if
    if pWorking then
       put line (the screen of stack pStackName) of the working screenRects into tRect
    else

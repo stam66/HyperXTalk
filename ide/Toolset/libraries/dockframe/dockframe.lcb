@@ -1,0 +1,191 @@
+/*
+EXPERIMENT (single-window Docked Layout, macOS only).
+
+Attaches one stack's window to another as a Cocoa child window, so that the
+Docked Layout's toolbar, panes and the user's stacks move, hide and change
+Space with one frame window. Windows are named by the windowId of the stack
+(the NSWindow's windowNumber).
+
+Loaded by revidedocklibrary from module.lcm beside this file. Build with:
+  lc-compile --modulepath . --modulepath <build>/modules/lci --output module.lcm dockframe.lcb
+*/
+library com.hyperxtalk.ide.dockframe
+
+use com.livecode.foreign
+use com.livecode.objc
+
+metadata title is "Dock Frame (experiment)"
+metadata author is "HyperXTalk"
+metadata version is "0.0.1"
+
+private type NSInteger is CSLong
+
+private foreign handler ObjC_NSApp() returns ObjcId \
+	binds to "objc:NSApplication.+sharedApplication"
+private foreign handler ObjC_WindowWithNumber(in pApp as ObjcId, in pNumber as NSInteger) returns optional ObjcId \
+	binds to "objc:NSApplication.-windowWithWindowNumber:"
+private foreign handler ObjC_AddChild(in pParent as ObjcId, in pChild as ObjcId, in pOrder as NSInteger) returns nothing \
+	binds to "objc:NSWindow.-addChildWindow:ordered:"
+private foreign handler ObjC_RemoveChild(in pParent as ObjcId, in pChild as ObjcId) returns nothing \
+	binds to "objc:NSWindow.-removeChildWindow:"
+private foreign handler ObjC_ParentWindow(in pWindow as ObjcId) returns optional ObjcId \
+	binds to "objc:NSWindow.-parentWindow"
+private foreign handler ObjC_WindowNumber(in pWindow as ObjcId) returns NSInteger \
+	binds to "objc:NSWindow.-windowNumber"
+private foreign handler ObjC_Level(in pWindow as ObjcId) returns NSInteger \
+	binds to "objc:NSWindow.-level"
+private foreign handler ObjC_SetLevel(in pWindow as ObjcId, in pLevel as NSInteger) returns nothing \
+	binds to "objc:NSWindow.-setLevel:"
+
+private foreign handler ObjC_CollectionBehavior(in pWindow as ObjcId) returns CULong \
+	binds to "objc:NSWindow.-collectionBehavior"
+private foreign handler ObjC_SetCollectionBehavior(in pWindow as ObjcId, in pBehavior as CULong) returns nothing \
+	binds to "objc:NSWindow.-setCollectionBehavior:"
+
+private foreign handler ObjC_OrderWindow(in pWindow as ObjcId, in pPlace as NSInteger, in pRelativeTo as NSInteger) returns nothing \
+	binds to "objc:NSWindow.-orderWindow:relativeTo:"
+private foreign handler ObjC_SetIgnoresMouseEvents(in pWindow as ObjcId, in pIgnore as CBool) returns nothing \
+	binds to "objc:NSWindow.-setIgnoresMouseEvents:"
+private foreign handler ObjC_StyleMask(in pWindow as ObjcId) returns CULong \
+	binds to "objc:NSWindow.-styleMask"
+
+private unsafe handler __Window(in pId as Number) returns optional ObjcId
+	return ObjC_WindowWithNumber(ObjC_NSApp(), pId)
+end handler
+
+/*
+Makes the window pChildId a child of the window pParentId, unless it already
+is. A child is given its parent's level by AppKit, which lets an ordinary
+window cover a palette; pFloating puts a palette back above them.
+Returns true if the window was attached by this call.
+*/
+public handler revDockFrameAttach(in pParentId as Number, in pChildId as Number, in pFloating as Boolean) returns Boolean
+	variable tAttached as Boolean
+	put false into tAttached
+	unsafe
+		variable tParent as optional ObjcId
+		variable tChild as optional ObjcId
+		put __Window(pParentId) into tParent
+		put __Window(pChildId) into tChild
+		if tParent is nothing or tChild is nothing then
+			return false
+		end if
+		variable tOld as optional ObjcId
+		put ObjC_ParentWindow(tChild) into tOld
+		variable tOldId as Number
+		put 0 into tOldId
+		if tOld is not nothing then
+			put ObjC_WindowNumber(tOld) into tOldId
+		end if
+		if tOldId is not pParentId then
+			if tOld is not nothing then
+				ObjC_RemoveChild(tOld, tChild)
+			end if
+			ObjC_AddChild(tParent, tChild, 1)
+			put true into tAttached
+		end if
+		if pFloating then
+			variable tLevel as Number
+			put ObjC_Level(tChild) into tLevel
+			if tLevel is not 3 then
+				ObjC_SetLevel(tChild, 3)
+			end if
+		end if
+	end unsafe
+	return tAttached
+end handler
+
+public handler revDockFrameDetach(in pChildId as Number) returns nothing
+	unsafe
+		variable tChild as optional ObjcId
+		put __Window(pChildId) into tChild
+		if tChild is nothing then
+			return
+		end if
+		variable tOld as optional ObjcId
+		put ObjC_ParentWindow(tChild) into tOld
+		if tOld is not nothing then
+			ObjC_RemoveChild(tOld, tChild)
+			-- A window that was behind its parent before it was attached
+			-- goes back behind it when let go, and so out of sight: keep
+			-- it in front (NSWindowAbove, of every window on its level).
+			ObjC_OrderWindow(tChild, 1, 0)
+		end if
+	end unsafe
+end handler
+
+/*
+Makes the window's green button zoom it to fill the screen, in place of
+taking it into a full-screen Space: the engine loses track of where a
+window is once it has gone full screen.
+*/
+public handler revDockFrameZoomOnly(in pId as Number) returns nothing
+	unsafe
+		variable tWindow as optional ObjcId
+		put __Window(pId) into tWindow
+		if tWindow is nothing then
+			return
+		end if
+		variable tBehavior as Number
+		put ObjC_CollectionBehavior(tWindow) into tBehavior
+		-- Clear FullScreenPrimary (128) and FullScreenAuxiliary (256), set
+		-- FullScreenNone (512).
+		variable tBits as Number
+		put tBehavior bitwise and 896 into tBits
+		put tBehavior - tBits + 512 into tBehavior
+		ObjC_SetCollectionBehavior(tWindow, tBehavior)
+	end unsafe
+end handler
+
+/* Whether the window is in a full-screen Space. */
+-- Makes a window let clicks through to what is behind it, or take them
+-- again. For the frame window while its background is hidden.
+public handler revDockFrameClickThrough(in pId as Number, in pOn as Boolean) returns nothing
+	unsafe
+		variable tWindow as optional ObjcId
+		put __Window(pId) into tWindow
+		if tWindow is nothing then
+			return
+		end if
+		ObjC_SetIgnoresMouseEvents(tWindow, pOn)
+	end unsafe
+end handler
+
+public handler revDockFrameIsFullScreen(in pId as Number) returns Boolean
+	variable tFull as Boolean
+	put false into tFull
+	unsafe
+		variable tWindow as optional ObjcId
+		put __Window(pId) into tWindow
+		if tWindow is not nothing then
+			variable tMask as Number
+			put ObjC_StyleMask(tWindow) into tMask
+			-- NSWindowStyleMaskFullScreen is 1 << 14.
+			if (tMask bitwise and 16384) is not 0 then
+				put true into tFull
+			end if
+		end if
+	end unsafe
+	return tFull
+end handler
+
+/* The windowId of the window's parent, or 0 if it has none. */
+public handler revDockFrameParent(in pChildId as Number) returns Number
+	variable tParentId as Number
+	put 0 into tParentId
+	unsafe
+		variable tChild as optional ObjcId
+		put __Window(pChildId) into tChild
+		if tChild is nothing then
+			return 0
+		end if
+		variable tParent as optional ObjcId
+		put ObjC_ParentWindow(tChild) into tParent
+		if tParent is not nothing then
+			put ObjC_WindowNumber(tParent) into tParentId
+		end if
+	end unsafe
+	return tParentId
+end handler
+
+end library
