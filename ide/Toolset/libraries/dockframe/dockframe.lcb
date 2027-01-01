@@ -151,6 +151,18 @@ public handler revDockFrameClickThrough(in pId as Number, in pOn as Boolean) ret
 	end unsafe
 end handler
 
+/* Nothing to do here: only the Windows frame needs its title bar put right. */
+public handler revDockFrameMakeMain(in pId as Number) returns nothing
+end handler
+
+/* Nothing to do here: only on Windows does the engine order the windows itself. */
+public handler revDockFrameRaise(in pId as Number) returns nothing
+end handler
+
+/* Nothing to do here: see the Windows library. */
+public handler revDockFrameFloat(in pId as Number) returns nothing
+end handler
+
 public handler revDockFrameIsFullScreen(in pId as Number) returns Boolean
 	variable tFull as Boolean
 	put false into tFull

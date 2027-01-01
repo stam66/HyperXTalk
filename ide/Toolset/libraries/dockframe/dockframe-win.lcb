@@ -1,0 +1,189 @@
+/*
+EXPERIMENT (single-window Docked Layout), Windows.
+
+The same handlers as dockframe.lcb (macOS), for Windows. A window is named
+by the windowId of its stack (the HWND). A window attached to the frame
+becomes one it owns: it stays in front of the frame and is minimised and
+restored with it. An owned window does not move with its owner, so the
+Docked Layout carries the windows itself when the frame moves.
+
+Loaded by revidedocklibrary from module-win.lcm beside this file. Build with:
+  lc-compile --modulepath . --modulepath <build>/modules/lci --output module-win.lcm dockframe-win.lcb
+*/
+library com.hyperxtalk.ide.dockframe.win
+
+use com.livecode.foreign
+
+metadata title is "Dock Frame for Windows (experiment)"
+metadata author is "HyperXTalk"
+metadata version is "0.0.1"
+
+private foreign handler Win_GetWindowLongPtr(in pWindow as UIntPtr, in pIndex as CInt) returns SIntPtr \
+	binds to "user32>GetWindowLongPtrW!stdcall"
+private foreign handler Win_SetWindowLongPtr(in pWindow as UIntPtr, in pIndex as CInt, in pValue as SIntPtr) returns SIntPtr \
+	binds to "user32>SetWindowLongPtrW!stdcall"
+private foreign handler Win_SetWindowPos(in pWindow as UIntPtr, in pAfter as SIntPtr, in pX as CInt, in pY as CInt, in pWidth as CInt, in pHeight as CInt, in pFlags as CUInt) returns CInt \
+	binds to "user32>SetWindowPos!stdcall"
+private foreign handler Win_IsWindow(in pWindow as UIntPtr) returns CInt \
+	binds to "user32>IsWindow!stdcall"
+
+-- GWLP_HWNDPARENT: the owner of a top-level window.
+constant kOwnerIndex is -8
+-- GWL_EXSTYLE, and WS_EX_TRANSPARENT in it.
+constant kExStyleIndex is -20
+constant kExTransparent is 32
+
+private unsafe handler __IsWindow(in pId as Number) returns Boolean
+	if pId is 0 then
+		return false
+	end if
+	return Win_IsWindow(pId) is not 0
+end handler
+
+/*
+Makes the frame pParentId the owner of the window pChildId, unless it is
+already. pFloating is not needed here: a palette is above ordinary windows
+already. Returns true if the window was attached by this call.
+*/
+public handler revDockFrameAttach(in pParentId as Number, in pChildId as Number, in pFloating as Boolean) returns Boolean
+	variable tAttached as Boolean
+	put false into tAttached
+	unsafe
+		if not __IsWindow(pParentId) or not __IsWindow(pChildId) then
+			return false
+		end if
+		variable tOld as Number
+		put Win_GetWindowLongPtr(pChildId, kOwnerIndex) into tOld
+		if tOld is not pParentId then
+			Win_SetWindowLongPtr(pChildId, kOwnerIndex, pParentId)
+			-- The order of the windows is not looked at again until one of
+			-- them is raised: bring it to the top, in front of its owner,
+			-- without moving, sizing or activating it (SWP_NOSIZE,
+			-- SWP_NOMOVE, SWP_NOACTIVATE).
+			Win_SetWindowPos(pChildId, 0, 0, 0, 0, 0, 19)
+			put true into tAttached
+		end if
+	end unsafe
+	return tAttached
+end handler
+
+public handler revDockFrameDetach(in pChildId as Number) returns nothing
+	unsafe
+		if not __IsWindow(pChildId) then
+			return
+		end if
+		if Win_GetWindowLongPtr(pChildId, kOwnerIndex) is not 0 then
+			Win_SetWindowLongPtr(pChildId, kOwnerIndex, 0)
+		end if
+	end unsafe
+end handler
+
+/* Nothing to do: maximising a window here fills the screen, no more. */
+public handler revDockFrameZoomOnly(in pId as Number) returns nothing
+end handler
+
+/*
+Makes a window let clicks through to what is behind it, or take them again.
+For the frame window while its background is hidden (the engine has made it
+a layered window by then, which this needs).
+*/
+public handler revDockFrameClickThrough(in pId as Number, in pOn as Boolean) returns nothing
+	unsafe
+		if not __IsWindow(pId) then
+			return
+		end if
+		variable tStyle as Number
+		put Win_GetWindowLongPtr(pId, kExStyleIndex) into tStyle
+		variable tHas as Boolean
+		put (tStyle bitwise and kExTransparent) is not 0 into tHas
+		if pOn and not tHas then
+			Win_SetWindowLongPtr(pId, kExStyleIndex, tStyle + kExTransparent)
+		else if tHas and not pOn then
+			Win_SetWindowLongPtr(pId, kExStyleIndex, tStyle - kExTransparent)
+		end if
+	end unsafe
+end handler
+
+/*
+Gives the frame an ordinary title bar and a button on the taskbar. The
+engine opens it as a tool window (WS_EX_TOOLWINDOW, 128), which has
+neither, nor minimise and maximise buttons; WS_EX_APPWINDOW is 262144.
+
+The frame is also made a window that a click does not activate
+(WS_EX_NOACTIVATE, 134217728). The engine keeps its own front-to-back list
+of stacks and orders the windows by it; a stack goes to the front of that
+list when its window is activated, and the frame must stay at the back.
+*/
+public handler revDockFrameMakeMain(in pId as Number) returns nothing
+	unsafe
+		if not __IsWindow(pId) then
+			return
+		end if
+		variable tStyle as Number
+		variable tNew as Number
+		put Win_GetWindowLongPtr(pId, kExStyleIndex) into tStyle
+		put tStyle into tNew
+		if (tNew bitwise and 128) is not 0 then
+			subtract 128 from tNew
+		end if
+		if (tNew bitwise and 262144) is 0 then
+			add 262144 to tNew
+		end if
+		if (tNew bitwise and 134217728) is 0 then
+			add 134217728 to tNew
+		end if
+		if tNew is not tStyle then
+			Win_SetWindowLongPtr(pId, kExStyleIndex, tNew)
+			-- SWP_FRAMECHANGED (32) with no move, size, order or activation.
+			Win_SetWindowPos(pId, 0, 0, 0, 0, 0, 55)
+		end if
+	end unsafe
+end handler
+
+/*
+Brings a window to the front and activates it, which also puts its stack at
+the front of the engine's list of stacks: see revDockFrameMakeMain.
+*/
+public handler revDockFrameRaise(in pId as Number) returns nothing
+	unsafe
+		if not __IsWindow(pId) then
+			return
+		end if
+		-- SWP_NOSIZE and SWP_NOMOVE.
+		Win_SetWindowPos(pId, 0, 0, 0, 0, 0, 3)
+	end unsafe
+end handler
+
+/*
+Puts a window in front of every other, as it is and without activating it,
+and without the engine or the system re-ordering other windows because of
+it (SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+SWP_NOSENDCHANGING). For the panes, which are to stay in front of the
+user's stacks.
+*/
+public handler revDockFrameFloat(in pId as Number) returns nothing
+	unsafe
+		if not __IsWindow(pId) then
+			return
+		end if
+		Win_SetWindowPos(pId, 0, 0, 0, 0, 0, 1555)
+	end unsafe
+end handler
+
+public handler revDockFrameIsFullScreen(in pId as Number) returns Boolean
+	return false
+end handler
+
+/* The windowId of the window's owner, or 0 if it has none. */
+public handler revDockFrameParent(in pChildId as Number) returns Number
+	variable tParentId as Number
+	put 0 into tParentId
+	unsafe
+		if __IsWindow(pChildId) then
+			put Win_GetWindowLongPtr(pChildId, kOwnerIndex) into tParentId
+		end if
+	end unsafe
+	return tParentId
+end handler
+
+end library

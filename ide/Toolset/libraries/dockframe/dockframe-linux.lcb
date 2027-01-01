@@ -1,0 +1,155 @@
+/*
+EXPERIMENT (single-window Docked Layout), Linux (X11, or Xwayland).
+
+The same handlers as dockframe.lcb (macOS), for Linux. A window is named
+by the windowId of its stack (the X window). A window attached to the
+frame is made transient for it: the window manager keeps it in front of the
+frame and, as a rule, minimises and restores it with it. A transient window
+does not move with the frame, so the Docked Layout carries the windows
+itself when the frame moves.
+
+Loaded by revidedocklibrary from module-linux.lcm beside this file. Build with:
+  lc-compile --modulepath . --modulepath <build>/modules/lci --output module-linux.lcm dockframe-linux.lcb
+*/
+library com.hyperxtalk.ide.dockframe.linux
+
+use com.livecode.foreign
+
+metadata title is "Dock Frame for Linux (experiment)"
+metadata author is "HyperXTalk"
+metadata version is "0.0.1"
+
+private foreign handler Gdk_DisplayGetDefault() returns optional Pointer \
+	binds to "c:libgdk-3.so.0>gdk_display_get_default"
+private foreign handler Gdk_X11DisplayGetXDisplay(in pDisplay as Pointer) returns optional Pointer \
+	binds to "c:libgdk-3.so.0>gdk_x11_display_get_xdisplay"
+private foreign handler X_SetTransientForHint(in pDisplay as Pointer, in pWindow as CULong, in pFor as CULong) returns CInt \
+	binds to "c:libX11.so.6>XSetTransientForHint"
+private foreign handler X_GetTransientForHint(in pDisplay as Pointer, in pWindow as CULong, out rFor as CULong) returns CInt \
+	binds to "c:libX11.so.6>XGetTransientForHint"
+private foreign handler X_DeleteProperty(in pDisplay as Pointer, in pWindow as CULong, in pAtom as CULong) returns CInt \
+	binds to "c:libX11.so.6>XDeleteProperty"
+private foreign handler X_Flush(in pDisplay as Pointer) returns CInt \
+	binds to "c:libX11.so.6>XFlush"
+private foreign handler X_ShapeCombineRectangles(in pDisplay as Pointer, in pWindow as CULong, in pKind as CInt, in pX as CInt, in pY as CInt, in pRects as optional Pointer, in pCount as CInt, in pOp as CInt, in pOrdering as CInt) returns nothing \
+	binds to "c:libXext.so.6>XShapeCombineRectangles"
+private foreign handler X_ShapeCombineMask(in pDisplay as Pointer, in pWindow as CULong, in pKind as CInt, in pX as CInt, in pY as CInt, in pMask as CULong, in pOp as CInt) returns nothing \
+	binds to "c:libXext.so.6>XShapeCombineMask"
+
+-- The predefined atom XA_WM_TRANSIENT_FOR.
+constant kTransientForAtom is 68
+-- ShapeInput (the part of a window that takes clicks) and ShapeSet.
+constant kShapeInput is 2
+constant kShapeSet is 0
+
+private unsafe handler __Display() returns optional Pointer
+	variable tGdk as optional Pointer
+	put Gdk_DisplayGetDefault() into tGdk
+	if tGdk is nothing then
+		return nothing
+	end if
+	return Gdk_X11DisplayGetXDisplay(tGdk)
+end handler
+
+private unsafe handler __TransientFor(in pDisplay as Pointer, in pWindow as Number) returns Number
+	variable tFor as Number
+	put 0 into tFor
+	if X_GetTransientForHint(pDisplay, pWindow, tFor) is 0 then
+		return 0
+	end if
+	return tFor
+end handler
+
+/*
+Makes the window pChildId transient for the frame pParentId, unless it is
+already. pFloating is not needed here. Returns true if the window was
+attached by this call.
+*/
+public handler revDockFrameAttach(in pParentId as Number, in pChildId as Number, in pFloating as Boolean) returns Boolean
+	variable tAttached as Boolean
+	put false into tAttached
+	unsafe
+		variable tDisplay as optional Pointer
+		put __Display() into tDisplay
+		if tDisplay is nothing or pParentId is 0 or pChildId is 0 then
+			return false
+		end if
+		if __TransientFor(tDisplay, pChildId) is not pParentId then
+			X_SetTransientForHint(tDisplay, pChildId, pParentId)
+			X_Flush(tDisplay)
+			put true into tAttached
+		end if
+	end unsafe
+	return tAttached
+end handler
+
+public handler revDockFrameDetach(in pChildId as Number) returns nothing
+	unsafe
+		variable tDisplay as optional Pointer
+		put __Display() into tDisplay
+		if tDisplay is nothing or pChildId is 0 then
+			return
+		end if
+		if __TransientFor(tDisplay, pChildId) is not 0 then
+			X_DeleteProperty(tDisplay, pChildId, kTransientForAtom)
+			X_Flush(tDisplay)
+		end if
+	end unsafe
+end handler
+
+/* Nothing to do: maximising a window here fills the screen, no more. */
+public handler revDockFrameZoomOnly(in pId as Number) returns nothing
+end handler
+
+/*
+Makes a window let clicks through to what is behind it (its input shape is
+made empty), or take them again. For the frame window while its background
+is hidden.
+*/
+public handler revDockFrameClickThrough(in pId as Number, in pOn as Boolean) returns nothing
+	unsafe
+		variable tDisplay as optional Pointer
+		put __Display() into tDisplay
+		if tDisplay is nothing or pId is 0 then
+			return
+		end if
+		if pOn then
+			X_ShapeCombineRectangles(tDisplay, pId, kShapeInput, 0, 0, nothing, 0, kShapeSet, 0)
+		else
+			X_ShapeCombineMask(tDisplay, pId, kShapeInput, 0, 0, 0, kShapeSet)
+		end if
+		X_Flush(tDisplay)
+	end unsafe
+end handler
+
+/* Nothing to do here: only the Windows frame needs its title bar put right. */
+public handler revDockFrameMakeMain(in pId as Number) returns nothing
+end handler
+
+/* Nothing to do here: only on Windows does the engine order the windows itself. */
+public handler revDockFrameRaise(in pId as Number) returns nothing
+end handler
+
+/* Nothing to do here: see the Windows library. */
+public handler revDockFrameFloat(in pId as Number) returns nothing
+end handler
+
+public handler revDockFrameIsFullScreen(in pId as Number) returns Boolean
+	return false
+end handler
+
+/* The windowId of the window this one is transient for, or 0 if none. */
+public handler revDockFrameParent(in pChildId as Number) returns Number
+	variable tParentId as Number
+	put 0 into tParentId
+	unsafe
+		variable tDisplay as optional Pointer
+		put __Display() into tDisplay
+		if tDisplay is not nothing and pChildId is not 0 then
+			put __TransientFor(tDisplay, pChildId) into tParentId
+		end if
+	end unsafe
+	return tParentId
+end handler
+
+end library

@@ -406,7 +406,8 @@ constant kDockFramePreference = "ideDockFrame"
 constant kDockFrameRectPreference = "ideDockFrameRect"
 constant kDockFrameStack = "revIDEDockFrame"
 constant kDockFrameModule = "com.hyperxtalk.ide.dockframe"
-# The frame's title bar is outside its rect.
+# The frame's title bar is outside its rect: its height on macOS, and what
+# is taken for it elsewhere until the frame is open and can be measured.
 constant kDockFrameTitleBar = 28
 constant kDockFrameMinWidth = 900
 constant kDockFrameMinHeight = 520
@@ -417,19 +418,35 @@ Returns true if the frame window can be used here: macOS, and the library
 that attaches the windows has been built.
 */
 function revIDEDockFrameAvailable
-   if the platform is not "MacOS" then return false
    if sFrameModule is empty then
       put "missing" into sFrameModule
-      if kDockFrameModule is among the lines of the loadedExtensions then
+      # One library for each platform, with the same handlers.
+      local tModule, tFile, tBuilt
+      switch the platform
+         case "MacOS"
+            put kDockFrameModule into tModule
+            put "module.lcm" into tBuilt
+            break
+         case "Win32"
+            put kDockFrameModule & ".win" into tModule
+            put "module-win.lcm" into tBuilt
+            break
+         case "Linux"
+            put kDockFrameModule & ".linux" into tModule
+            put "module-linux.lcm" into tBuilt
+            break
+         default
+            return false
+      end switch
+      if tModule is among the lines of the loadedExtensions then
          put "loaded" into sFrameModule
       else
-         local tFile
          put the filename of me into tFile
          set the itemDelimiter to "/"
-         put "dockframe/module.lcm" into the last item of tFile
+         put "dockframe/" & tBuilt into the last item of tFile
          if there is a file tFile then
             load extension from file tFile
-            if kDockFrameModule is among the lines of the loadedExtensions then
+            if tModule is among the lines of the loadedExtensions then
                put "loaded" into sFrameModule
             end if
          end if
@@ -437,6 +454,24 @@ function revIDEDockFrameAvailable
    end if
    return sFrameModule is "loaded"
 end revIDEDockFrameAvailable
+
+# On macOS a window attached to the frame is moved with it by the system.
+# Elsewhere it only stays in front of the frame and is minimised with it,
+# and the layout carries it when the frame moves: see __frameCarry.
+private function __frameCarries
+   return the platform is not "MacOS"
+end __frameCarries
+
+# The height of the frame's title bar, which is outside its rect.
+private function __frameTitleBar
+   if the platform is "MacOS" then return kDockFrameTitleBar
+   if there is a stack kDockFrameStack and the mode of stack kDockFrameStack is not 0 then
+      local tHeight
+      put the top of stack kDockFrameStack - item 2 of the effective rect of stack kDockFrameStack into tHeight
+      if tHeight > 0 then return tHeight
+   end if
+   return kDockFrameTitleBar
+end __frameTitleBar
 
 /**
 Returns true if the docked layout is on and is to be kept in one frame
@@ -462,12 +497,14 @@ end revIDEDockFrameRect
 /**
 The area the toolbar and the panes fill: the frame window's content, and,
 while its background is hidden, its title bar too, which is not seen then.
+Not where the toolbar has a title bar of its own (Windows and Linux): that
+one lies over the frame's whether the frame is seen or not.
 */
 function revIDEDockFrameLayoutRect
    local tRect
    put revIDEDockFrameRect() into tRect
-   if tRect is not empty and revIDEDockFrameIsHidden() then
-      subtract kDockFrameTitleBar from item 2 of tRect
+   if tRect is not empty and revIDEDockFrameIsHidden() and not __frameCarries() then
+      subtract __frameTitleBar() from item 2 of tRect
    end if
    return tRect
 end revIDEDockFrameLayoutRect
@@ -478,10 +515,21 @@ the panes, and a click there goes to what is behind. The window then has no
 title bar, so it stays where it is until the background is shown again.
 */
 function revIDEDockFrameIsHidden
+   if not revIDEDockFrameCanHide() then return false
    return revIDEGetPreference("ideDockFrameHidden") is true
 end revIDEDockFrameIsHidden
 
+/**
+Whether the frame's background can be hidden here. Not on Windows: making
+a window see-through has the engine make the window anew there, and Windows
+destroys every window that the old one owned, which is all of the IDE's.
+*/
+function revIDEDockFrameCanHide
+   return the platform is not "Win32"
+end revIDEDockFrameCanHide
+
 command revIDEDockToggleFrameHidden
+   if not revIDEDockFrameCanHide() then exit revIDEDockToggleFrameHidden
    revIDESetPreference "ideDockFrameHidden", not revIDEDockFrameIsHidden()
    __frameApplyHidden
 end revIDEDockToggleFrameHidden
@@ -489,6 +537,7 @@ end revIDEDockToggleFrameHidden
 private command __frameApplyHidden
    if there is not a stack kDockFrameStack then exit __frameApplyHidden
    if the mode of stack kDockFrameStack is 0 then exit __frameApplyHidden
+   if not revIDEDockFrameCanHide() then exit __frameApplyHidden
    local tHidden
    put revIDEDockFrameIsHidden() into tHidden
    if tHidden then
@@ -571,7 +620,11 @@ private function __frameScript
          "end systemAppearanceChanged" & return & return & \
          "on uniconifyStack" & return & \
          "   revIDEDockFrameChanged" & return & \
+         "   revIDEDockFrameBelow" & return & \
          "end uniconifyStack" & return & return & \
+         "on resumeStack" & return & \
+         "   revIDEDockFrameBelow" & return & \
+         "end resumeStack" & return & return & \
          "on closeStackRequest" & return & \
          "   send" && quote & "revIDEDockSetFrame false" & quote && "to me in 0 milliseconds" & return & \
          "end closeStackRequest" & return
@@ -658,7 +711,9 @@ private command __frameOpen
       if revIDEGetPreference("ideDockFrameFullScreen") is not true then
          revDockFrameZoomOnly the windowId of stack kDockFrameStack
       end if
+      revDockFrameMakeMain the windowId of stack kDockFrameStack
       __frameApplyHidden
+      put empty into sFrameCarriedRect
    end if
 end __frameOpen
 
@@ -712,10 +767,99 @@ local sFrameDragging, sFrameMovedAt
 # the toolbar, and whether it has since been made to fill the space between
 # the panes. See revIDEDockFrameKeepInWell.
 local sFrameRestoreRect, sFrameFilled
+# Where the frame was when its windows were last carried: see __frameCarry.
+local sFrameCarriedRect
+
+# Where the windows do not move with the frame (see __frameCarries): each
+# time the frame has moved without changing size, every window attached to
+# it is moved by as much. The toolbar and the panes are put in their exact
+# places again by the layout once the frame is let go of.
+private command __frameCarry pExcept
+   if not __frameCarries() then exit __frameCarry
+   local tRect, tDX, tDY, tFrameId, tStack, tWas
+   put revIDEDockFrameRect() into tRect
+   if tRect is empty or sFrameModule is not "loaded" then
+      put empty into sFrameCarriedRect
+      exit __frameCarry
+   end if
+   if sFrameCarriedRect is not empty \
+         and item 3 of tRect - item 1 of tRect is item 3 of sFrameCarriedRect - item 1 of sFrameCarriedRect \
+         and item 4 of tRect - item 2 of tRect is item 4 of sFrameCarriedRect - item 2 of sFrameCarriedRect then
+      put item 1 of tRect - item 1 of sFrameCarriedRect into tDX
+      put item 2 of tRect - item 2 of sFrameCarriedRect into tDY
+      if tDX is not 0 or tDY is not 0 then
+         put the windowId of stack kDockFrameStack into tFrameId
+         put sLayingOut into tWas
+         put true into sLayingOut
+         repeat for each line tStack in the openStacks
+            if tStack is kDockFrameStack or tStack is pExcept then next repeat
+            if the mode of stack tStack is 0 or not the visible of stack tStack then next repeat
+            if revDockFrameParent(the windowId of stack tStack) is not tFrameId then next repeat
+            set the topLeft of stack tStack to the left of stack tStack + tDX, the top of stack tStack + tDY
+         end repeat
+         put tWas into sLayingOut
+      end if
+   end if
+   put tRect into sFrameCarriedRect
+end __frameCarry
+
+/**
+On Windows the engine orders the windows by its own list of stacks, in which
+the frame goes to the front when it opens or is activated. Every window of
+the frame that is not a palette (those are kept in front anyway) is raised
+again, back to front, so that the frame is behind them all once more.
+*/
+command revIDEDockFrameBelow
+   if the platform is not "Win32" then exit revIDEDockFrameBelow
+   if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameBelow
+   local tFrameId, tStacks, tIndex, tStack
+   put the windowId of stack kDockFrameStack into tFrameId
+   put the openStacks into tStacks
+   repeat with tIndex = the number of lines of tStacks down to 1
+      put line tIndex of tStacks into tStack
+      if tStack is kDockFrameStack then next repeat
+      if the mode of stack tStack is 0 or the mode of stack tStack > 3 then next repeat
+      if not the visible of stack tStack then next repeat
+      if revDockFrameParent(the windowId of stack tStack) is not tFrameId then next repeat
+      revDockFrameRaise the windowId of stack tStack
+   end repeat
+   revIDEDockFrameFloatPanes
+end revIDEDockFrameBelow
+
+/**
+On Windows: puts the panes (the palettes of the frame) in front of the
+frame's other windows again. Activating one of those can leave them behind
+the frame.
+*/
+command revIDEDockFrameFloatPanes
+   if the platform is not "Win32" then exit revIDEDockFrameFloatPanes
+   if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameFloatPanes
+   local tFrameId, tStacks, tIndex, tStack
+   put the windowId of stack kDockFrameStack into tFrameId
+   put the openStacks into tStacks
+   repeat with tIndex = the number of lines of tStacks down to 1
+      put line tIndex of tStacks into tStack
+      if the mode of stack tStack < 4 or not the visible of stack tStack then next repeat
+      if revDockFrameParent(the windowId of stack tStack) is not tFrameId then next repeat
+      revDockFrameFloat the windowId of stack tStack
+   end repeat
+end revIDEDockFrameFloatPanes
+
+private command __frameFloatPanesSoon
+   if the platform is not "Win32" or revIDEDockFrameRect() is empty then exit __frameFloatPanesSoon
+   if "revIDEDockFrameFloatPanes" is not in the pendingMessages then
+      send "revIDEDockFrameFloatPanes" to me in 50 milliseconds
+   end if
+end __frameFloatPanesSoon
+
+on resumeStack
+   __frameFloatPanesSoon
+   pass resumeStack
+end resumeStack
 
 command revIDEDockFrameAttach
    if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameAttach
-   local tFrameId, tStack
+   local tFrameId, tStack, tNew
    put the windowId of stack kDockFrameStack into tFrameId
    repeat for each line tStack in the openStacks
       if tStack is kDockFrameStack then next repeat
@@ -727,7 +871,9 @@ command revIDEDockFrameAttach
       # all of them alike and not over the one and under the others.
       get revDockFrameAttach(tFrameId, the windowId of stack tStack, \
             the mode of stack tStack is 4 or tStack is revIDEPaletteToStackName("menubar"))
+      if it is true then put true into tNew
    end repeat
+   if tNew is true then revIDEDockFrameBelow
 end revIDEDockFrameAttach
 
 # A window attached to the frame is dragged at a quarter of the usual rate
@@ -740,6 +886,8 @@ end revIDEDockFrameAttach
 # stack that moves just after the frame did is being carried, not dragged.
 private command __frameStackDragged pStack
    if sFrameDragging is not empty then exit __frameStackDragged
+   # Only where an attached window is moved by the system with the frame.
+   if __frameCarries() then exit __frameStackDragged
    if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit __frameStackDragged
    if the mouse is up then exit __frameStackDragged
    if sFrameMovedAt is not empty and the milliseconds - sFrameMovedAt < 600 then exit __frameStackDragged
@@ -902,6 +1050,7 @@ it by themselves; when its size changes they are laid out again.
 */
 command revIDEDockFrameChanged
    if not revIDEDockIsOn() or sLayingOut is true then exit revIDEDockFrameChanged
+   __frameCarry
    __frameMenubarFit
    revIDEDockLayout
    if "revIDEDockFrameSettled" is not in the pendingMessages then
@@ -915,6 +1064,7 @@ the system, so nothing is laid out until it has been dropped.
 */
 command revIDEDockFrameMoved
    if not revIDEDockIsOn() or sLayingOut is true then exit revIDEDockFrameMoved
+   __frameCarry
    if the mouse is down then put the milliseconds into sFrameMovedAt
    if the mouse is up then
       revIDEDockFrameChanged
@@ -942,6 +1092,29 @@ end revIDEDockFrameRecolor
 
 command revIDEDockFrameToolbarMoved
    if sLayingOut is true then exit revIDEDockFrameToolbarMoved
+   if __frameCarries() and revIDEDockFrameRect() is not empty then
+      # Here the toolbar has a title bar of its own, which lies over the
+      # frame's: it is the one the user takes hold of. So the frame goes
+      # where the toolbar is taken, and the other windows with it.
+      local tMenuBar, tHome, tDX, tDY, tWas
+      put revIDEPaletteToStackName("menubar") into tMenuBar
+      put revIDEDockFrameLayoutRect() into tHome
+      put the left of stack tMenuBar - item 1 of tHome into tDX
+      put the top of stack tMenuBar - item 2 of tHome into tDY
+      if tDX is not 0 or tDY is not 0 then
+         if sFrameCarriedRect is empty then put revIDEDockFrameRect() into sFrameCarriedRect
+         put sLayingOut into tWas
+         put true into sLayingOut
+         set the topLeft of stack kDockFrameStack to the left of stack kDockFrameStack + tDX, \
+               the top of stack kDockFrameStack + tDY
+         put tWas into sLayingOut
+         __frameCarry tMenuBar
+      end if
+      if "revIDEDockFrameSettled" is not in the pendingMessages then
+         send "revIDEDockFrameSettled" to me in 400 milliseconds
+      end if
+      exit revIDEDockFrameToolbarMoved
+   end if
    if the mouse is down then
       if "revIDEDockFrameSettled" is not in the pendingMessages then
          send "revIDEDockFrameSettled" to me in 400 milliseconds
@@ -964,13 +1137,18 @@ command revIDEDockFrameSettled
    # so that the toolbar and panes, placed by that rect, sit exactly in it.
    local tRect
    put revIDEDockFrameRect() into tRect
-   put true into sLayingOut
-   set the rect of stack kDockFrameStack to item 1 of tRect + 1, item 2 to 4 of tRect
-   set the rect of stack kDockFrameStack to tRect
-   put false into sLayingOut
+   if the platform is "MacOS" then
+      put true into sLayingOut
+      set the rect of stack kDockFrameStack to item 1 of tRect + 1, item 2 to 4 of tRect
+      set the rect of stack kDockFrameStack to tRect
+      put false into sLayingOut
+   end if
    __frameMenubarFit
    revIDESetPreference kDockFrameRectPreference, revIDEDockFrameRect()
    revIDEDockLayout
+   # On Windows moving the frame activates it, which puts it in front of
+   # its own windows: they are raised again.
+   revIDEDockFrameBelow
    # Coming out of full screen the system puts the panes back on the
    # ordinary window level a moment after the frame has its size, so they
    # are gone over once more when that is over.

@@ -2207,7 +2207,7 @@ private function revMenubarViewMenu pContext
    # EXPERIMENT: the docked layout in one frame window (macOS).
    if revIDEDockFrameAvailable() then
       put toggleMenuItem("Single Window (Experimental)", revIDEDockFrameIsOn()) & cr after tView
-      if revIDEDockFrameIsOn() then
+      if revIDEDockFrameIsOn() and revIDEDockFrameCanHide() then
          put toggleMenuItem("Hide Single Window Background", revIDEDockFrameIsHidden()) & cr after tView
       end if
    end if
