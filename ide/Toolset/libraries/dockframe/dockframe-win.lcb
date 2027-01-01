@@ -24,14 +24,27 @@ private foreign handler Win_SetWindowLongPtr(in pWindow as UIntPtr, in pIndex as
 	binds to "user32>SetWindowLongPtrW!stdcall"
 private foreign handler Win_SetWindowPos(in pWindow as UIntPtr, in pAfter as SIntPtr, in pX as CInt, in pY as CInt, in pWidth as CInt, in pHeight as CInt, in pFlags as CUInt) returns CInt \
 	binds to "user32>SetWindowPos!stdcall"
+private foreign handler Win_SetLayeredWindowAttributes(in pWindow as UIntPtr, in pKey as CUInt, in pAlpha as CUInt, in pFlags as CUInt) returns CInt \
+	binds to "user32>SetLayeredWindowAttributes!stdcall"
+private foreign handler Win_DwmSetWindowAttribute(in pWindow as UIntPtr, in pAttribute as CUInt, inout xValue as CInt, in pSize as CUInt) returns CInt \
+	binds to "dwmapi>DwmSetWindowAttribute!stdcall"
+private foreign handler Win_IsZoomed(in pWindow as UIntPtr) returns CInt \
+	binds to "user32>IsZoomed!stdcall"
+private foreign handler Win_ShowWindow(in pWindow as UIntPtr, in pHow as CInt) returns CInt \
+	binds to "user32>ShowWindow!stdcall"
 private foreign handler Win_IsWindow(in pWindow as UIntPtr) returns CInt \
 	binds to "user32>IsWindow!stdcall"
+private foreign handler Win_GetWindow(in pWindow as UIntPtr, in pWhich as CUInt) returns UIntPtr \
+	binds to "user32>GetWindow!stdcall"
 
 -- GWLP_HWNDPARENT: the owner of a top-level window.
 constant kOwnerIndex is -8
 -- GWL_EXSTYLE, and WS_EX_TRANSPARENT in it.
 constant kExStyleIndex is -20
 constant kExTransparent is 32
+-- WS_EX_LAYERED, and LWA_ALPHA for SetLayeredWindowAttributes.
+constant kExLayered is 524288
+constant kLayeredAlpha is 2
 
 private unsafe handler __IsWindow(in pId as Number) returns Boolean
 	if pId is 0 then
@@ -83,9 +96,10 @@ public handler revDockFrameZoomOnly(in pId as Number) returns nothing
 end handler
 
 /*
-Makes a window let clicks through to what is behind it, or take them again.
-For the frame window while its background is hidden (the engine has made it
-a layered window by then, which this needs).
+Hides the frame window's background, or shows it again: the window is made
+fully see-through and lets clicks through to what is behind it. This is done
+here and not with the stack's blendLevel: for that the engine makes the
+window anew, and Windows destroys every window the old one owned.
 */
 public handler revDockFrameClickThrough(in pId as Number, in pOn as Boolean) returns nothing
 	unsafe
@@ -96,10 +110,22 @@ public handler revDockFrameClickThrough(in pId as Number, in pOn as Boolean) ret
 		put Win_GetWindowLongPtr(pId, kExStyleIndex) into tStyle
 		variable tHas as Boolean
 		put (tStyle bitwise and kExTransparent) is not 0 into tHas
-		if pOn and not tHas then
-			Win_SetWindowLongPtr(pId, kExStyleIndex, tStyle + kExTransparent)
-		else if tHas and not pOn then
+		variable tLayered as Boolean
+		put (tStyle bitwise and kExLayered) is not 0 into tLayered
+		if pOn then
+			if not tLayered then
+				add kExLayered to tStyle
+			end if
+			if not tHas then
+				add kExTransparent to tStyle
+			end if
+			Win_SetWindowLongPtr(pId, kExStyleIndex, tStyle)
+			Win_SetLayeredWindowAttributes(pId, 0, 0, kLayeredAlpha)
+		else if tHas then
 			Win_SetWindowLongPtr(pId, kExStyleIndex, tStyle - kExTransparent)
+			if tLayered then
+				Win_SetLayeredWindowAttributes(pId, 0, 255, kLayeredAlpha)
+			end if
 		end if
 	end unsafe
 end handler
@@ -109,10 +135,10 @@ Gives the frame an ordinary title bar and a button on the taskbar. The
 engine opens it as a tool window (WS_EX_TOOLWINDOW, 128), which has
 neither, nor minimise and maximise buttons; WS_EX_APPWINDOW is 262144.
 
-The frame is also made a window that a click does not activate
-(WS_EX_NOACTIVATE, 134217728). The engine keeps its own front-to-back list
-of stacks and orders the windows by it; a stack goes to the front of that
-list when its window is activated, and the frame must stay at the back.
+The frame stays a window that a click activates: the engine keeps its own
+front-to-back list of stacks and orders the windows by it, and a stack goes
+to the front of that list when its window is activated, so the dock library
+puts the frame behind its windows again afterwards.
 */
 public handler revDockFrameMakeMain(in pId as Number) returns nothing
 	unsafe
@@ -128,9 +154,6 @@ public handler revDockFrameMakeMain(in pId as Number) returns nothing
 		end if
 		if (tNew bitwise and 262144) is 0 then
 			add 262144 to tNew
-		end if
-		if (tNew bitwise and 134217728) is 0 then
-			add 134217728 to tNew
 		end if
 		if tNew is not tStyle then
 			Win_SetWindowLongPtr(pId, kExStyleIndex, tNew)
@@ -170,6 +193,59 @@ public handler revDockFrameFloat(in pId as Number) returns nothing
 	end unsafe
 end handler
 
+/*
+Gives a window a maximise button that can be pressed, or takes it away
+(WS_MAXIMIZEBOX, 65536, in GWL_STYLE, -16). For the toolbar, whose title bar
+lies over the frame's: its button stands in for the frame's. See
+revDockFrameTakeZoom.
+*/
+public handler revDockFrameZoomBox(in pId as Number, in pOn as Boolean) returns nothing
+	unsafe
+		if not __IsWindow(pId) then
+			return
+		end if
+		variable tStyle as Number
+		put Win_GetWindowLongPtr(pId, -16) into tStyle
+		variable tHas as Boolean
+		put (tStyle bitwise and 65536) is not 0 into tHas
+		-- The window is only maximised for a moment (see revDockFrameTakeZoom):
+		-- without this Windows animates it, stretched to the whole screen
+		-- (DWMWA_TRANSITIONS_FORCEDISABLED, 3).
+		variable tNoAnimation as Number
+		if pOn then
+			put 1 into tNoAnimation
+		else
+			put 0 into tNoAnimation
+		end if
+		Win_DwmSetWindowAttribute(pId, 3, tNoAnimation, 4)
+		if pOn and not tHas then
+			Win_SetWindowLongPtr(pId, -16, tStyle + 65536)
+			Win_SetWindowPos(pId, 0, 0, 0, 0, 0, 55)
+		else if tHas and not pOn then
+			Win_SetWindowLongPtr(pId, -16, tStyle - 65536)
+			Win_SetWindowPos(pId, 0, 0, 0, 0, 0, 55)
+		end if
+	end unsafe
+end handler
+
+/*
+If the window has been maximised (its maximise button was pressed), puts it
+back as it was, without activating it (SW_SHOWNOACTIVATE, 4), and returns
+true: the caller then maximises the frame instead.
+*/
+public handler revDockFrameTakeZoom(in pId as Number) returns Boolean
+	unsafe
+		if not __IsWindow(pId) then
+			return false
+		end if
+		if Win_IsZoomed(pId) is 0 then
+			return false
+		end if
+		Win_ShowWindow(pId, 4)
+	end unsafe
+	return true
+end handler
+
 public handler revDockFrameIsFullScreen(in pId as Number) returns Boolean
 	return false
 end handler
@@ -184,6 +260,29 @@ public handler revDockFrameParent(in pChildId as Number) returns Number
 		end if
 	end unsafe
 	return tParentId
+end handler
+
+/*
+How many windows are in front of this one (GW_HWNDPREV, 3): 0 for the
+frontmost, and -1 if it is not a window. For telling whether the windows of
+the frame are still in the right order without touching them: putting a
+window in front that is there already makes it flicker.
+*/
+public handler revDockFrameDepth(in pId as Number) returns Number
+	variable tDepth as Number
+	variable tWindow as Number
+	put 0 into tDepth
+	unsafe
+		if not __IsWindow(pId) then
+			return -1
+		end if
+		put Win_GetWindow(pId, 3) into tWindow
+		repeat while tWindow is not 0 and tDepth < 5000
+			add 1 to tDepth
+			put Win_GetWindow(tWindow, 3) into tWindow
+		end repeat
+	end unsafe
+	return tDepth
 end handler
 
 end library

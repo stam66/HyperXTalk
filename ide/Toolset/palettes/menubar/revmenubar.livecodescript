@@ -774,18 +774,26 @@ on layoutMenu
    # Docked layout: the tool buttons go after the toolbar\'s own, and the
    # toolbar then runs the width of the screen.
    revIDEDockLayoutToolbar the long id of me, tLeft, tTop, tPanelsLeft, tDebugLeft
-   set the width of me to the result
+   local tNewWidth
+   put the result into tNewWidth
    set the height of group "revMenuBar" of me to kMenuBarHeight
-   set the width of group "revMenuBar" of me to the width of me
+   set the width of group "revMenuBar" of me to tNewWidth
    set the topleft of group "revMenuBar" of me to 0,0
    # The line under the menus runs the width of the toolbar, which the
    # docked layout makes wider than its own buttons.
-   set the rect of button "Divider" of group "revMenuBar" of me to 0, kMenuBarHeight - kDividerWidth, max(tLeft + kPadding, the width of me), kMenuBarHeight
-   set the topleft of me to tTopLeft
+   set the rect of button "Divider" of group "revMenuBar" of me to 0, kMenuBarHeight - kDividerWidth, max(tLeft + kPadding, tNewWidth), kMenuBarHeight
    unlock messages
    
    updateButtonState
    unlock screen
+   # The window itself is sized and put back only now. A stack's rect that
+   # is set while the screen is locked is applied later, by opening its
+   # window again, and on Windows that brings it in front of the panes: at
+   # every step, when the Docked Layout's single window is being resized.
+   lock messages
+   if the width of me is not tNewWidth then set the width of me to tNewWidth
+   if the topLeft of me is not tTopLeft then set the topLeft of me to tTopLeft
+   unlock messages
 end layoutMenu	
 
 function revMenubarItems

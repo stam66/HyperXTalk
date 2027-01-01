@@ -520,12 +520,10 @@ function revIDEDockFrameIsHidden
 end revIDEDockFrameIsHidden
 
 /**
-Whether the frame's background can be hidden here. Not on Windows: making
-a window see-through has the engine make the window anew there, and Windows
-destroys every window that the old one owned, which is all of the IDE's.
+Whether the frame's background can be hidden here.
 */
 function revIDEDockFrameCanHide
-   return the platform is not "Win32"
+   return true
 end revIDEDockFrameCanHide
 
 command revIDEDockToggleFrameHidden
@@ -540,10 +538,15 @@ private command __frameApplyHidden
    if not revIDEDockFrameCanHide() then exit __frameApplyHidden
    local tHidden
    put revIDEDockFrameIsHidden() into tHidden
-   if tHidden then
-      set the blendLevel of stack kDockFrameStack to 100
-   else
-      set the blendLevel of stack kDockFrameStack to 0
+   # Not on Windows: changing the blendLevel has the engine make the window
+   # anew there, and Windows destroys every window that the old one owned,
+   # which is all of the IDE's. The module makes it see-through instead.
+   if the platform is not "Win32" then
+      if tHidden then
+         set the blendLevel of stack kDockFrameStack to 100
+      else
+         set the blendLevel of stack kDockFrameStack to 0
+      end if
    end if
    revDockFrameClickThrough the windowId of stack kDockFrameStack, tHidden
    # The toolbar moves up over the title bar, or back down below it.
@@ -610,7 +613,7 @@ end __frameColor
 
 private function __frameScript
    return "on resizeStack" & return & \
-         "   revIDEDockFrameChanged" & return & \
+         "   revIDEDockFrameResized" & return & \
          "end resizeStack" & return & return & \
          "on moveStack" & return & \
          "   revIDEDockFrameMoved" & return & \
@@ -623,8 +626,17 @@ private function __frameScript
          "   revIDEDockFrameBelow" & return & \
          "end uniconifyStack" & return & return & \
          "on resumeStack" & return & \
-         "   revIDEDockFrameBelow" & return & \
+         "   revIDEDockFrameResumed" & return & \
          "end resumeStack" & return & return & \
+         "on mouseDown" & return & \
+         "   revIDEDockFrameResumed" & return & \
+         "end mouseDown" & return & return & \
+         "on mouseUp" & return & \
+         "   revIDEDockFrameResumed" & return & \
+         "end mouseUp" & return & return & \
+         "on mouseRelease" & return & \
+         "   revIDEDockFrameResumed" & return & \
+         "end mouseRelease" & return & return & \
          "on closeStackRequest" & return & \
          "   send" && quote & "revIDEDockSetFrame false" & quote && "to me in 0 milliseconds" & return & \
          "end closeStackRequest" & return
@@ -720,6 +732,7 @@ end __frameOpen
 # The windows are let go first: closing the frame would take them with it.
 private command __frameClose
    if there is not a stack kDockFrameStack then exit __frameClose
+   __frameZoomBox false
    local tStack
    if sFrameModule is "loaded" then
       repeat for each line tStack in the openStacks
@@ -769,6 +782,8 @@ local sFrameDragging, sFrameMovedAt
 local sFrameRestoreRect, sFrameFilled
 # Where the frame was when its windows were last carried: see __frameCarry.
 local sFrameCarriedRect
+local sFrameUnmaximisedRect
+local sFrameZoomBoxSet
 
 # Where the windows do not move with the frame (see __frameCarries): each
 # time the frame has moved without changing size, every window attached to
@@ -812,7 +827,7 @@ again, back to front, so that the frame is behind them all once more.
 command revIDEDockFrameBelow
    if the platform is not "Win32" then exit revIDEDockFrameBelow
    if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameBelow
-   local tFrameId, tStacks, tIndex, tStack
+   local tFrameId, tStacks, tIndex, tStack, tTop
    put the windowId of stack kDockFrameStack into tFrameId
    put the openStacks into tStacks
    repeat with tIndex = the number of lines of tStacks down to 1
@@ -822,9 +837,123 @@ command revIDEDockFrameBelow
       if not the visible of stack tStack then next repeat
       if revDockFrameParent(the windowId of stack tStack) is not tFrameId then next repeat
       revDockFrameRaise the windowId of stack tStack
+      put tStack into tTop
    end repeat
+   # The panes too: once the frame has been the active window the engine has
+   # it in front of them in its list, and puts it there again whenever it
+   # next orders the windows. Then the stack that was in front is raised
+   # once more, so that it and not a pane is the active window.
+   repeat with tIndex = the number of lines of tStacks down to 1
+      put line tIndex of tStacks into tStack
+      if the mode of stack tStack < 4 or not the visible of stack tStack then next repeat
+      if revDockFrameParent(the windowId of stack tStack) is not tFrameId then next repeat
+      revDockFrameRaise the windowId of stack tStack
+   end repeat
+   if tTop is not empty then revDockFrameRaise the windowId of stack tTop
    revIDEDockFrameFloatPanes
 end revIDEDockFrameBelow
+
+/**
+Sent by the frame window when it becomes the active window, which on Windows
+puts it in front of its own windows. They are raised again, but not while
+the mouse button is held: raising them makes one of them the active window,
+and that ends a resize of the frame that the press has just begun. Until the
+button is let go they are only put in front, as they are.
+*/
+command revIDEDockFrameResumed
+   if the platform is not "Win32" then exit revIDEDockFrameResumed
+   if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameResumed
+   if the mouse is down then
+      if "revIDEDockFrameResumed" is not in the pendingMessages then
+         send "revIDEDockFrameResumed" to me in 100 milliseconds
+      end if
+      # Windows that are in the right order are left alone: putting them in
+      # front again makes them flicker, all through a resize of the frame.
+      __frameFloatAll
+      exit revIDEDockFrameResumed
+   end if
+   revIDEDockFrameBelow
+   # The system can still be re-ordering the windows after the click: they
+   # are gone over once more when it has finished.
+   if "revIDEDockFrameBelowAgain" is not in the pendingMessages then
+      send "revIDEDockFrameBelowAgain" to me in 400 milliseconds
+   end if
+end revIDEDockFrameResumed
+
+/**
+On Windows: puts every window of the frame in front of it again, as it is
+and without activating it, and the panes in front of the others. Nothing is
+touched if they are in that order already.
+*/
+private command __frameFloatAll pRelist
+   if the platform is not "Win32" then exit __frameFloatAll
+   if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit __frameFloatAll
+   if __frameOrderIsRight() then exit __frameFloatAll
+   local tFrameId, tStacks, tIndex, tStack, tOwned
+   put the windowId of stack kDockFrameStack into tFrameId
+   put the openStacks into tStacks
+   repeat with tIndex = the number of lines of tStacks down to 1
+      put line tIndex of tStacks into tStack
+      if tStack is kDockFrameStack then next repeat
+      if the mode of stack tStack is 0 or the mode of stack tStack > 3 then next repeat
+      if not the visible of stack tStack then next repeat
+      if revDockFrameParent(the windowId of stack tStack) is not tFrameId then next repeat
+      put tStack & return after tOwned
+   end repeat
+   # The engine has the frame in front of these in its own list of stacks
+   # (the press made it the active window), and puts the windows in that
+   # order at every step of a resize. Going to an open stack while the
+   # screen is locked moves it up that list and touches no window, so the
+   # frame is last in the list again and the engine leaves the order alone.
+   # Only once a resize is under way: at the press itself it would end
+   # the resize before it began.
+   # And only if the frame is in front of one of them in that list: going
+   # to a stack also brings its window to the front a moment later.
+   if pRelist is true and tOwned is not empty and \
+         lineOffset(kDockFrameStack, tStacks) < lineOffset(line 1 of tOwned, tStacks) then
+      lock screen
+      __lockMessages
+      repeat for each line tStack in tOwned
+         go stack tStack
+      end repeat
+      __unlockMessages
+      unlock screen
+   end if
+   repeat for each line tStack in tOwned
+      revDockFrameFloat the windowId of stack tStack
+   end repeat
+   revIDEDockFrameFloatPanes
+end __frameFloatAll
+
+command revIDEDockFrameBelowAgain
+   if the mouse is up then revIDEDockFrameBelow
+end revIDEDockFrameBelowAgain
+
+/**
+On Windows: whether the frame's windows are in the order they belong in,
+front to back: the panes, then its other windows, then the frame itself.
+*/
+private function __frameOrderIsRight
+   local tFrameId, tFrameDepth, tStack, tId, tDepth, tPaneMax, tOtherMin
+   put the windowId of stack kDockFrameStack into tFrameId
+   put revDockFrameDepth(tFrameId) into tFrameDepth
+   put -1 into tPaneMax
+   put tFrameDepth into tOtherMin
+   repeat for each line tStack in the openStacks
+      if tStack is kDockFrameStack or the mode of stack tStack is 0 then next repeat
+      if not the visible of stack tStack then next repeat
+      put the windowId of stack tStack into tId
+      if revDockFrameParent(tId) is not tFrameId then next repeat
+      put revDockFrameDepth(tId) into tDepth
+      if tDepth > tFrameDepth then return false
+      if the mode of stack tStack > 3 then
+         put max(tPaneMax, tDepth) into tPaneMax
+      else
+         put min(tOtherMin, tDepth) into tOtherMin
+      end if
+   end repeat
+   return tPaneMax < tOtherMin
+end __frameOrderIsRight
 
 /**
 On Windows: puts the panes (the palettes of the frame) in front of the
@@ -834,6 +963,7 @@ the frame.
 command revIDEDockFrameFloatPanes
    if the platform is not "Win32" then exit revIDEDockFrameFloatPanes
    if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameFloatPanes
+   if __frameOrderIsRight() then exit revIDEDockFrameFloatPanes
    local tFrameId, tStacks, tIndex, tStack
    put the windowId of stack kDockFrameStack into tFrameId
    put the openStacks into tStacks
@@ -850,7 +980,33 @@ private command __frameFloatPanesSoon
    if "revIDEDockFrameFloatPanes" is not in the pendingMessages then
       send "revIDEDockFrameFloatPanes" to me in 50 milliseconds
    end if
+   # And once more when the system has finished re-ordering the windows:
+   # coming back from another application that can take longer.
+   if "revIDEDockFrameRefloat" is not in the pendingMessages then
+      send "revIDEDockFrameRefloat" to me in 400 milliseconds
+   end if
 end __frameFloatPanesSoon
+
+command revIDEDockFrameRefloat
+   revIDEDockFrameFloatPanes
+end revIDEDockFrameRefloat
+
+on resume
+   __frameFloatPanesSoon
+   pass resume
+end resume
+
+/**
+On Windows: dragging a stack can leave the panes behind the frame. They are
+put in front again now, and once more when the mouse button is let go.
+*/
+command revIDEDockFrameAfterStackDrag
+   if the platform is not "Win32" or revIDEDockFrameRect() is empty then exit revIDEDockFrameAfterStackDrag
+   revIDEDockFrameFloatPanes
+   if the mouse is down and "revIDEDockFrameAfterStackDrag" is not in the pendingMessages then
+      send "revIDEDockFrameAfterStackDrag" to me in 100 milliseconds
+   end if
+end revIDEDockFrameAfterStackDrag
 
 on resumeStack
    __frameFloatPanesSoon
@@ -874,6 +1030,7 @@ command revIDEDockFrameAttach
       if it is true then put true into tNew
    end repeat
    if tNew is true then revIDEDockFrameBelow
+   __frameZoomBox true
 end revIDEDockFrameAttach
 
 # A window attached to the frame is dragged at a quarter of the usual rate
@@ -1001,6 +1158,7 @@ private command __frameKeepInWellSoon pTarget
 end __frameKeepInWellSoon
 
 on resizeStack
+   if revIDEDockFrameTookZoom() then pass resizeStack
    if revIDEDockIsOn() then __frameKeepInWellSoon the long id of the target
    pass resizeStack
 end resizeStack
@@ -1009,6 +1167,11 @@ on moveStack
    if revIDEDockFrameRect() is not empty and the mouse is down then
       local tTarget
       put the long id of the target into tTarget
+      # Not for the panes as the layout moves them, nor the frame itself:
+      # only a window the user is dragging.
+      if sLayingOut is not true and kDockFrameStack is not in tTarget then
+         revIDEDockFrameAfterStackDrag
+      end if
       if word 1 of tTarget is "card" then
          __frameStackDragged the short name of the owner of tTarget
       else if word 1 of tTarget is "stack" then
@@ -1030,7 +1193,29 @@ private command __frameMenubarFit
    if tFrame is empty or there is not a stack tMenuBar or the mode of stack tMenuBar is 0 then exit __frameMenubarFit
    put item 3 of tFrame - item 1 of tFrame into tWidth
    if the width of stack tMenuBar is not tWidth then
-      __relayoutMenubar
+      # On Windows, during a resize, the toolbar's window takes its new
+      # width first. Its layout then changes only what is in it, with the
+      # screen locked, and it is drawn once; otherwise it is drawn laid out
+      # for the new width in a window of the old one, and again when the
+      # window follows, which flickers at every step.
+      if the platform is "Win32" and the mouse is down and tWidth >= the minWidth of stack tMenuBar then
+         # In one step, to where it belongs: when the frame's left edge is
+         # the one being dragged the toolbar has to follow it, and sizing
+         # it first and moving it afterwards shows it in between.
+         local tArea
+         put revIDEStackScreenRect(tMenuBar, true) into tArea
+         __lockMessages
+         if tArea is "0,0,0,0" then
+            set the width of stack tMenuBar to tWidth
+         else
+            set the rect of stack tMenuBar to item 1 of tArea, item 2 of tArea, \
+                  item 1 of tArea + tWidth, item 2 of tArea + the height of stack tMenuBar
+         end if
+         __unlockMessages
+         dispatch "layoutMenu" to stack tMenuBar
+      else
+         __relayoutMenubar
+      end if
       if the width of stack tMenuBar > tWidth then
          put the width of stack tMenuBar into tWidth
          set the minWidth of stack kDockFrameStack to tWidth
@@ -1045,6 +1230,26 @@ private command __frameMenubarFit
 end __frameMenubarFit
 
 /**
+Sent by the frame window as it is resized. The engine locks the screen
+around that message, and a stack's rect that is set while the screen is
+locked is applied later, by opening its window again. On Windows that brings
+the window to the front: the toolbar then came in front of the panes, with
+the stacks and the frame behind it, at every step of a resize. So there the
+screen is unlocked while the windows are laid out. (Doing it just after the
+message instead is no good: nothing that is sent arrives until the resize
+is over.)
+*/
+command revIDEDockFrameResized
+   local tLocked
+   if the platform is "Win32" and the lockScreen then
+      put true into tLocked
+      unlock screen
+   end if
+   revIDEDockFrameChanged
+   if tLocked is true then lock screen
+end revIDEDockFrameResized
+
+/**
 Sent by the frame window when it is moved or resized. Its windows move with
 it by themselves; when its size changes they are laid out again.
 */
@@ -1053,6 +1258,10 @@ command revIDEDockFrameChanged
    __frameCarry
    __frameMenubarFit
    revIDEDockLayout
+   # On Windows a press on the frame's edge puts it in front of its own
+   # windows, and they are not raised again until the button is let go
+   # (that would end the resize): until then they are only put in front.
+   if the mouse is down then __frameFloatAll true
    if "revIDEDockFrameSettled" is not in the pendingMessages then
       send "revIDEDockFrameSettled" to me in 400 milliseconds
    end if
@@ -1090,7 +1299,77 @@ command revIDEDockFrameRecolor
    end if
 end revIDEDockFrameRecolor
 
+/**
+On Windows the toolbar's title bar lies over the frame's, so its maximise
+button stands in for the frame's. When it has been pressed the toolbar is
+put back as it was and the frame is maximised, or restored, instead.
+Returns true if that happened.
+*/
+function revIDEDockFrameTookZoom
+   if the platform is not "Win32" then return false
+   if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then return false
+   local tMenuBar
+   put revIDEPaletteToStackName("menubar") into tMenuBar
+   if there is not a stack tMenuBar or the mode of stack tMenuBar is 0 then return false
+   if not revDockFrameTakeZoom(the windowId of stack tMenuBar) then return false
+   if "revIDEDockFrameToggleMaximise" is not in the pendingMessages then
+      send "revIDEDockFrameToggleMaximise" to me in 50 milliseconds
+   end if
+   return true
+end revIDEDockFrameTookZoom
+
+/**
+Makes the frame fill its screen, or puts it back to the size it had.
+*/
+command revIDEDockFrameToggleMaximise
+   if revIDEDockFrameRect() is empty then exit revIDEDockFrameToggleMaximise
+   local tRect, tScreen, tLine, tLoc, tMax, tNew
+   put revIDEDockFrameRect() into tRect
+   put (item 1 of tRect + item 3 of tRect) div 2, (item 2 of tRect + item 4 of tRect) div 2 into tLoc
+   repeat for each line tLine in the working screenRects
+      if tLoc is within tLine then put tLine into tScreen
+   end repeat
+   if tScreen is empty then put line 1 of the working screenRects into tScreen
+   put tScreen into tMax
+   add __frameTitleBar() to item 2 of tMax
+   if abs(item 1 of tRect - item 1 of tMax) < 3 and abs(item 2 of tRect - item 2 of tMax) < 3 \
+         and abs(item 3 of tRect - item 3 of tMax) < 3 and abs(item 4 of tRect - item 4 of tMax) < 3 then
+      put sFrameUnmaximisedRect into tNew
+      if the number of items of tNew is not 4 then
+         put tMax into tNew
+         add (item 3 of tMax - item 1 of tMax) div 10 to item 1 of tNew
+         add (item 4 of tMax - item 2 of tMax) div 10 to item 2 of tNew
+         subtract (item 3 of tMax - item 1 of tMax) div 10 from item 3 of tNew
+         subtract (item 4 of tMax - item 2 of tMax) div 10 from item 4 of tNew
+      end if
+   else
+      put tRect into sFrameUnmaximisedRect
+      put tMax into tNew
+   end if
+   put empty into sFrameCarriedRect
+   set the rect of stack kDockFrameStack to tNew
+   revIDEDockFrameChanged
+   if "revIDEDockFrameSettled" is not in the pendingMessages then
+      send "revIDEDockFrameSettled" to me in 400 milliseconds
+   end if
+end revIDEDockFrameToggleMaximise
+
+# On Windows: the toolbar's maximise button can be pressed while the frame
+# is there. See revIDEDockFrameTookZoom.
+private command __frameZoomBox pOn
+   if the platform is not "Win32" or sFrameModule is not "loaded" then exit __frameZoomBox
+   local tMenuBar
+   put revIDEPaletteToStackName("menubar") into tMenuBar
+   if there is not a stack tMenuBar or the mode of stack tMenuBar is 0 then exit __frameZoomBox
+   # Not again at each step of a drag: this is called at every layout, and
+   # setting it redraws the toolbar's border.
+   if the mouse is down and sFrameZoomBoxSet is (the windowId of stack tMenuBar, pOn) then exit __frameZoomBox
+   put (the windowId of stack tMenuBar, pOn) into sFrameZoomBoxSet
+   revDockFrameZoomBox the windowId of stack tMenuBar, pOn
+end __frameZoomBox
+
 command revIDEDockFrameToolbarMoved
+   if revIDEDockFrameTookZoom() then exit revIDEDockFrameToolbarMoved
    if sLayingOut is true then exit revIDEDockFrameToolbarMoved
    if __frameCarries() and revIDEDockFrameRect() is not empty then
       # Here the toolbar has a title bar of its own, which lies over the
@@ -1110,6 +1389,10 @@ command revIDEDockFrameToolbarMoved
          put tWas into sLayingOut
          __frameCarry tMenuBar
       end if
+      # On Windows each step of the drag puts the toolbar, the stacks and
+      # the frame in front of the panes: they are put back at once, and not
+      # only when the drag is next looked at.
+      if the mouse is down then __frameFloatAll
       if "revIDEDockFrameSettled" is not in the pendingMessages then
          send "revIDEDockFrameSettled" to me in 400 milliseconds
       end if
