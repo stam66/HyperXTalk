@@ -487,10 +487,17 @@ end revIDEDockFrameIsOn
 Returns the rect of the frame window, or empty if it is not showing. This is
 the area the docked layout fills in place of the screen.
 */
+# On Windows: the frame's rect when it was last at rest, and the rect the
+# layout is to go by while an edge is dragged.
+local sFrameRestRect, sFrameLiveRect, sFrameEdgeDrag
+
 function revIDEDockFrameRect
    if there is not a stack kDockFrameStack then return empty
    if the mode of stack kDockFrameStack is 0 then return empty
    if not the visible of stack kDockFrameStack then return empty
+   # While its left or top edge is dragged on Windows: see
+   # revIDEDockFrameResized.
+   if sFrameLiveRect is not empty then return sFrameLiveRect
    return the rect of stack kDockFrameStack
 end revIDEDockFrameRect
 
@@ -784,6 +791,7 @@ local sFrameRestoreRect, sFrameFilled
 local sFrameCarriedRect
 local sFrameUnmaximisedRect
 local sFrameZoomBoxSet
+local sFrameMovePending
 
 # Where the windows do not move with the frame (see __frameCarries): each
 # time the frame has moved without changing size, every window attached to
@@ -1245,7 +1253,30 @@ command revIDEDockFrameResized
       put true into tLocked
       unlock screen
    end if
+   put false into sFrameMovePending
+   # While the left or top edge is dragged the engine has the frame's new
+   # position at once but its new size only some steps later, so the rect
+   # it gives has the right or bottom edge out of place by as much as the
+   # drag has gone on since. That edge is not moving at all: it is taken
+   # from where the frame was before the drag. (Not when the frame is as
+   # small as it can be, where the edge pushes the whole frame along.)
+   if the platform is "Win32" and the mouse is down then put true into sFrameEdgeDrag
+   if the platform is "Win32" and the mouse is down and sFrameRestRect is not empty then
+      local tRect, tLive
+      put the rect of stack kDockFrameStack into tRect
+      put tRect into tLive
+      if item 1 of tRect is not item 1 of sFrameRestRect \
+            and the width of stack kDockFrameStack > the minWidth of stack kDockFrameStack then
+         put item 3 of sFrameRestRect into item 3 of tLive
+      end if
+      if item 2 of tRect is not item 2 of sFrameRestRect \
+            and the height of stack kDockFrameStack > the minHeight of stack kDockFrameStack then
+         put item 4 of sFrameRestRect into item 4 of tLive
+      end if
+      if tLive is not tRect then put tLive into sFrameLiveRect
+   end if
    revIDEDockFrameChanged
+   put empty into sFrameLiveRect
    if tLocked is true then lock screen
 end revIDEDockFrameResized
 
@@ -1255,7 +1286,16 @@ it by themselves; when its size changes they are laid out again.
 */
 command revIDEDockFrameChanged
    if not revIDEDockIsOn() or sLayingOut is true then exit revIDEDockFrameChanged
-   __frameCarry
+   # From the first step of an edge drag on Windows until the frame has
+   # settled, nothing is carried: the rects the engine gives in between
+   # (and for a moment after the button is let go) can look like a move of
+   # the whole frame when only an edge has moved.
+   if sFrameEdgeDrag is true then
+      put revIDEDockFrameRect() into sFrameCarriedRect
+   else
+      if the mouse is up then put the rect of stack kDockFrameStack into sFrameRestRect
+      __frameCarry
+   end if
    __frameMenubarFit
    revIDEDockLayout
    # On Windows a press on the frame's edge puts it in front of its own
@@ -1273,7 +1313,32 @@ the system, so nothing is laid out until it has been dropped.
 */
 command revIDEDockFrameMoved
    if not revIDEDockIsOn() or sLayingOut is true then exit revIDEDockFrameMoved
-   __frameCarry
+   # On Windows the frame is moved by its toolbar (see
+   # revIDEDockFrameToolbarMoved), so when it moves with the mouse down its
+   # left or top edge is being dragged. The move is reported before the
+   # new size: carrying the windows now would shift them all by the
+   # distance the edge moved, and the layout that follows the resize would
+   # put the panes back, at every step. The resize lays everything out.
+   # Unless no resize follows: then the edge is being pushed past the
+   # frame's smallest width or height, which slides the whole frame along.
+   # That shows at the next move, when the one before is still waiting for
+   # its resize and the frame is as small as it can be; the windows are
+   # then carried as for any move.
+   if the platform is "Win32" and the mouse is down then
+      put the milliseconds into sFrameMovedAt
+      if sFrameMovePending is true and (the width of stack kDockFrameStack <= the minWidth of stack kDockFrameStack \
+            or the height of stack kDockFrameStack <= the minHeight of stack kDockFrameStack) then
+         __frameCarry
+      else
+         put true into sFrameMovePending
+      end if
+      if "revIDEDockFrameSettled" is not in the pendingMessages then
+         send "revIDEDockFrameSettled" to me in 400 milliseconds
+      end if
+      exit revIDEDockFrameMoved
+   end if
+   # Not for a move that arrives late from an edge drag just ended.
+   if sFrameEdgeDrag is not true then __frameCarry
    if the mouse is down then put the milliseconds into sFrameMovedAt
    if the mouse is up then
       revIDEDockFrameChanged
@@ -1388,6 +1453,7 @@ command revIDEDockFrameToolbarMoved
                the top of stack kDockFrameStack + tDY
          put tWas into sLayingOut
          __frameCarry tMenuBar
+         put the rect of stack kDockFrameStack into sFrameRestRect
       end if
       # On Windows each step of the drag puts the toolbar, the stacks and
       # the frame in front of the panes: they are put back at once, and not
@@ -1415,6 +1481,15 @@ command revIDEDockFrameSettled
       exit revIDEDockFrameSettled
    end if
    if revIDEDockFrameRect() is empty then exit revIDEDockFrameSettled
+   # A last move of the frame that no resize followed: see
+   # revIDEDockFrameMoved.
+   if sFrameMovePending is true then
+      put false into sFrameMovePending
+      if the width of stack kDockFrameStack <= the minWidth of stack kDockFrameStack \
+            or the height of stack kDockFrameStack <= the minHeight of stack kDockFrameStack then
+         __frameCarry
+      end if
+   end if
    # After a drag the engine can be a pixel or two behind where the window
    # was dropped. Setting its rect puts the window where the engine has it,
    # so that the toolbar and panes, placed by that rect, sit exactly in it.
@@ -1426,6 +1501,9 @@ command revIDEDockFrameSettled
       set the rect of stack kDockFrameStack to tRect
       put false into sLayingOut
    end if
+   put revIDEDockFrameRect() into sFrameRestRect
+   put false into sFrameEdgeDrag
+   put revIDEDockFrameRect() into sFrameCarriedRect
    __frameMenubarFit
    revIDESetPreference kDockFrameRectPreference, revIDEDockFrameRect()
    revIDEDockLayout
