@@ -308,7 +308,9 @@ on setMenuProperties
       set the decorations of me to empty
       set the topLeft of me to item 1 to 2 of tScreenRect
    else
-      set the decorations of me to "default"
+      # EXPERIMENT (single window): on Linux the frame's title bar stands
+      # in for the toolbar's while its background shows.
+      set the decorations of me to revIDEDockFrameToolbarDecorations()
    end if
 end setMenuProperties
 

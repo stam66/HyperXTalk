@@ -462,6 +462,42 @@ private function __frameCarries
    return the platform is not "MacOS"
 end __frameCarries
 
+# Whether the toolbar has a title bar of its own, lying over the frame's:
+# it is then the one the frame is moved by. On Windows always. On Linux
+# only while the frame's background is hidden: the frame's title bar is
+# then unseen with the rest of it (a window manager draws no title bar
+# over a window whose content is see-through). While the background
+# shows, the frame's own title bar is seen, with the system's maximise
+# button, and the toolbar has none.
+private function __frameToolbarHasBar
+   if the platform is "MacOS" then return false
+   if the platform is "Win32" then return true
+   return revIDEDockFrameIsHidden()
+end __frameToolbarHasBar
+
+/**
+The decorations the toolbar is to have where it is not macOS.
+*/
+function revIDEDockFrameToolbarDecorations
+   if the platform is "Win32" or __frameToolbarHasBar() then return "default"
+   if not revIDEDockFrameIsOn() or there is not a stack kDockFrameStack then return "default"
+   return empty
+end revIDEDockFrameToolbarDecorations
+
+# On Linux: gives the toolbar its title bar, or takes it away.
+private command __frameToolbarBar
+   if the platform is "MacOS" or the platform is "Win32" then exit __frameToolbarBar
+   local tMenuBar, tWant
+   put revIDEPaletteToStackName("menubar") into tMenuBar
+   if there is not a stack tMenuBar or the mode of stack tMenuBar is 0 then exit __frameToolbarBar
+   put revIDEDockFrameToolbarDecorations() into tWant
+   if the decorations of stack tMenuBar is not tWant then
+      __lockMessages
+      set the decorations of stack tMenuBar to tWant
+      __unlockMessages
+   end if
+end __frameToolbarBar
+
 # The height of the frame's title bar, which is outside its rect.
 private function __frameTitleBar
    if the platform is "MacOS" then return kDockFrameTitleBar
@@ -490,6 +526,8 @@ the area the docked layout fills in place of the screen.
 # On Windows: the frame's rect when it was last at rest, and the rect the
 # layout is to go by while an edge is dragged.
 local sFrameRestRect, sFrameLiveRect, sFrameEdgeDrag
+local sFrameDragKind
+local sFrameRealScale
 
 function revIDEDockFrameRect
    if there is not a stack kDockFrameStack then return empty
@@ -556,6 +594,7 @@ private command __frameApplyHidden
       end if
    end if
    revDockFrameClickThrough the windowId of stack kDockFrameStack, tHidden
+   __frameToolbarBar
    # The toolbar moves up over the title bar, or back down below it.
    if revIDEDockIsOn() then
       __frameMenubarHome
@@ -754,6 +793,7 @@ private command __frameClose
    end if
    delete stack kDockFrameStack
    __unlockMessages
+   __frameToolbarBar
 end __frameClose
 
 # The windows that belong to the frame: the toolbar, the docked panes and
@@ -1024,6 +1064,7 @@ end resumeStack
 command revIDEDockFrameAttach
    if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameAttach
    local tFrameId, tStack, tNew
+   __frameToolbarBar
    put the windowId of stack kDockFrameStack into tFrameId
    repeat for each line tStack in the openStacks
       if tStack is kDockFrameStack then next repeat
@@ -1247,6 +1288,26 @@ screen is unlocked while the windows are laid out. (Doing it just after the
 message instead is no good: nothing that is sent arrives until the resize
 is over.)
 */
+# On Linux, with the frame at rest: how many of the screen's pixels make
+# one of the engine's, from where the window says it is and where the
+# engine has it. Empty (and the window is then not asked during a drag) if
+# the two do not agree at that scale.
+private command __frameRealScale
+   put empty into sFrameRealScale
+   if the platform is not "Linux" or sFrameModule is not "loaded" then exit __frameRealScale
+   if there is not a stack kDockFrameStack or the mode of stack kDockFrameStack is 0 then exit __frameRealScale
+   local tReal, tRect, tScale, tIndex
+   put revDockFrameRealRect(the windowId of stack kDockFrameStack) into tReal
+   put the rect of stack kDockFrameStack into tRect
+   if the number of items of tReal is not 4 or item 3 of tRect <= item 1 of tRect then exit __frameRealScale
+   put (item 3 of tReal - item 1 of tReal) / (item 3 of tRect - item 1 of tRect) into tScale
+   if tScale < 0.5 or tScale > 4 then exit __frameRealScale
+   repeat with tIndex = 1 to 4
+      if abs(item tIndex of tReal / tScale - item tIndex of tRect) > 2 then exit __frameRealScale
+   end repeat
+   put tScale into sFrameRealScale
+end __frameRealScale
+
 command revIDEDockFrameResized
    local tLocked
    if the platform is "Win32" and the lockScreen then
@@ -1260,8 +1321,22 @@ command revIDEDockFrameResized
    # drag has gone on since. That edge is not moving at all: it is taken
    # from where the frame was before the drag. (Not when the frame is as
    # small as it can be, where the edge pushes the whole frame along.)
-   if the platform is "Win32" and the mouse is down then put true into sFrameEdgeDrag
-   if the platform is "Win32" and the mouse is down and sFrameRestRect is not empty then
+   if the platform is not "MacOS" and the mouse is down then put true into sFrameEdgeDrag
+   if the platform is "Linux" and the mouse is down and sFrameModule is "loaded" then
+      # On Linux the window is asked where it is: the engine also has the
+      # new size before the new place at some steps.
+      # It answers in the screen's own pixels, which on a scaled display
+      # are not the engine's: see __frameRealScale.
+      local tReal, tItem, tRound
+      put revDockFrameRealRect(the windowId of stack kDockFrameStack) into tReal
+      if the number of items of tReal is 4 and sFrameRealScale is a number then
+         repeat for each item tItem in tReal
+            put round(tItem / sFrameRealScale) & comma after tRound
+         end repeat
+         delete the last char of tRound
+         if tRound is not the rect of stack kDockFrameStack then put tRound into sFrameLiveRect
+      end if
+   else if the platform is "Win32" and the mouse is down and sFrameRestRect is not empty then
       local tRect, tLive
       put the rect of stack kDockFrameStack into tRect
       put tRect into tLive
@@ -1290,6 +1365,7 @@ command revIDEDockFrameChanged
    # settled, nothing is carried: the rects the engine gives in between
    # (and for a moment after the button is let go) can look like a move of
    # the whole frame when only an edge has moved.
+   if the mouse is up then __frameRealScale
    if sFrameEdgeDrag is true then
       put revIDEDockFrameRect() into sFrameCarriedRect
    else
@@ -1311,9 +1387,27 @@ end revIDEDockFrameChanged
 Sent by the frame window as it is moved. Its windows are carried with it by
 the system, so nothing is laid out until it has been dropped.
 */
+# Where the frame's own title bar is seen (Linux, background showing):
+# whether the pointer is on it, so that a move of the frame with the mouse
+# down is the frame being dragged by it and not by an edge.
+private function __frameTitleDrag
+   if __frameToolbarHasBar() or not __frameCarries() then return false
+   # Looked at once, at the first step of a drag: the pointer is not
+   # reported as it moves while the window manager has hold of the window.
+   if sFrameDragKind is not empty then return sFrameDragKind is "title"
+   put "edge" into sFrameDragKind
+   local tRect, tLoc, tBar
+   put the rect of stack kDockFrameStack into tRect
+   put the screenMouseLoc into tLoc
+   put __frameTitleBar() into tBar
+   if item 2 of tLoc >= item 2 of tRect or item 2 of tLoc < item 2 of tRect - tBar + 6 then return false
+   if item 1 of tLoc > item 1 of tRect + 12 and item 1 of tLoc < item 3 of tRect - 12 then put "title" into sFrameDragKind
+   return sFrameDragKind is "title"
+end __frameTitleDrag
+
 command revIDEDockFrameMoved
    if not revIDEDockIsOn() or sLayingOut is true then exit revIDEDockFrameMoved
-   # On Windows the frame is moved by its toolbar (see
+   # On Windows and Linux the frame is moved by its toolbar (see
    # revIDEDockFrameToolbarMoved), so when it moves with the mouse down its
    # left or top edge is being dragged. The move is reported before the
    # new size: carrying the windows now would shift them all by the
@@ -1324,7 +1418,7 @@ command revIDEDockFrameMoved
    # That shows at the next move, when the one before is still waiting for
    # its resize and the frame is as small as it can be; the windows are
    # then carried as for any move.
-   if the platform is "Win32" and the mouse is down then
+   if the platform is not "MacOS" and the mouse is down and not __frameTitleDrag() then
       put the milliseconds into sFrameMovedAt
       if sFrameMovePending is true and (the width of stack kDockFrameStack <= the minWidth of stack kDockFrameStack \
             or the height of stack kDockFrameStack <= the minHeight of stack kDockFrameStack) then
@@ -1436,7 +1530,7 @@ end __frameZoomBox
 command revIDEDockFrameToolbarMoved
    if revIDEDockFrameTookZoom() then exit revIDEDockFrameToolbarMoved
    if sLayingOut is true then exit revIDEDockFrameToolbarMoved
-   if __frameCarries() and revIDEDockFrameRect() is not empty then
+   if __frameToolbarHasBar() and revIDEDockFrameRect() is not empty then
       # Here the toolbar has a title bar of its own, which lies over the
       # frame's: it is the one the user takes hold of. So the frame goes
       # where the toolbar is taken, and the other windows with it.
@@ -1502,6 +1596,7 @@ command revIDEDockFrameSettled
       put false into sLayingOut
    end if
    put revIDEDockFrameRect() into sFrameRestRect
+   put empty into sFrameDragKind
    put false into sFrameEdgeDrag
    put revIDEDockFrameRect() into sFrameCarriedRect
    __frameMenubarFit

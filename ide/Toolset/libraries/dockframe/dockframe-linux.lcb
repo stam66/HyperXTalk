@@ -23,6 +23,10 @@ private foreign handler Gdk_DisplayGetDefault() returns optional Pointer \
 	binds to "c:libgdk-3.so.0>gdk_display_get_default"
 private foreign handler Gdk_X11DisplayGetXDisplay(in pDisplay as Pointer) returns optional Pointer \
 	binds to "c:libgdk-3.so.0>gdk_x11_display_get_xdisplay"
+private foreign handler X_GetGeometry(in pDisplay as Pointer, in pDrawable as CULong, out rRoot as CULong, out rX as CInt, out rY as CInt, out rWidth as CUInt, out rHeight as CUInt, out rBorder as CUInt, out rDepth as CUInt) returns CInt \
+	binds to "c:libX11.so.6>XGetGeometry"
+private foreign handler X_TranslateCoordinates(in pDisplay as Pointer, in pFrom as CULong, in pTo as CULong, in pX as CInt, in pY as CInt, out rX as CInt, out rY as CInt, out rChild as CULong) returns CInt \
+	binds to "c:libX11.so.6>XTranslateCoordinates"
 private foreign handler X_SetTransientForHint(in pDisplay as Pointer, in pWindow as CULong, in pFor as CULong) returns CInt \
 	binds to "c:libX11.so.6>XSetTransientForHint"
 private foreign handler X_GetTransientForHint(in pDisplay as Pointer, in pWindow as CULong, out rFor as CULong) returns CInt \
@@ -132,6 +136,36 @@ end handler
 
 /* Nothing to do here: see the Windows library. */
 public handler revDockFrameFloat(in pId as Number) returns nothing
+end handler
+
+/*
+Where the window is on the screen at this moment, as "left,top,right,bottom",
+or empty. While a window manager resizes a window by its left or top edge
+the engine has its new place and its new size at different times.
+*/
+public handler revDockFrameRealRect(in pId as Number) returns String
+	variable tRect as String
+	put "" into tRect
+	unsafe
+		variable tDisplay as optional Pointer
+		put __Display() into tDisplay
+		if tDisplay is not nothing and pId is not 0 then
+			variable tRoot as Number
+			variable tX as Number
+			variable tY as Number
+			variable tWidth as Number
+			variable tHeight as Number
+			variable tBorder as Number
+			variable tDepth as Number
+			variable tChild as Number
+			if X_GetGeometry(tDisplay, pId, tRoot, tX, tY, tWidth, tHeight, tBorder, tDepth) is not 0 then
+				if X_TranslateCoordinates(tDisplay, pId, tRoot, 0, 0, tX, tY, tChild) is not 0 then
+					put tX formatted as string & "," & tY formatted as string & "," & (tX + tWidth) formatted as string & "," & (tY + tHeight) formatted as string into tRect
+				end if
+			end if
+		end if
+	end unsafe
+	return tRect
 end handler
 
 public handler revDockFrameIsFullScreen(in pId as Number) returns Boolean
