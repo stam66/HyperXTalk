@@ -1039,8 +1039,43 @@ command revIDEDockFrameRefloat
    revIDEDockFrameFloatPanes
 end revIDEDockFrameRefloat
 
+private function __frameAppActive
+   if the platform is not "MacOS" then return true
+   return revDockFrameAppActive()
+end __frameAppActive
+
+# On macOS the toolbar floats above the stacks while this application is
+# in front. Left floating, it would stay in front of the windows of the
+# application the user switches to, so it is taken off that level when
+# this one goes to the background and put back when it returns.
+command revIDEDockFrameToolbarLevel
+   if the platform is not "MacOS" then exit revIDEDockFrameToolbarLevel
+   if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameToolbarLevel
+   if __frameAppActive() then
+      revIDEDockFrameAttach
+   else
+      revDockFrameUnfloat the windowId of stack revIDEPaletteToStackName("menubar")
+   end if
+end revIDEDockFrameToolbarLevel
+
+private command __frameToolbarLevelSoon
+   if the platform is not "MacOS" or revIDEDockFrameRect() is empty then exit __frameToolbarLevelSoon
+   revIDEDockFrameToolbarLevel
+   # The system reports the change of application a moment after the
+   # message, so it is looked at once more.
+   if "revIDEDockFrameToolbarLevel" is not in the pendingMessages then
+      send "revIDEDockFrameToolbarLevel" to me in 300 milliseconds
+   end if
+end __frameToolbarLevelSoon
+
+on suspend
+   __frameToolbarLevelSoon
+   pass suspend
+end suspend
+
 on resume
    __frameFloatPanesSoon
+   __frameToolbarLevelSoon
    pass resume
 end resume
 
@@ -1063,7 +1098,7 @@ end resumeStack
 
 command revIDEDockFrameAttach
    if revIDEDockFrameRect() is empty or sFrameModule is not "loaded" then exit revIDEDockFrameAttach
-   local tFrameId, tStack, tNew
+   local tFrameId, tStack, tNew, tFloat
    __frameToolbarBar
    put the windowId of stack kDockFrameStack into tFrameId
    repeat for each line tStack in the openStacks
@@ -1074,8 +1109,14 @@ command revIDEDockFrameAttach
       if tStack is sFrameDragging then next repeat
       # The toolbar floats as the panes do, so that a stack slides under
       # all of them alike and not over the one and under the others.
-      get revDockFrameAttach(tFrameId, the windowId of stack tStack, \
-            the mode of stack tStack is 4 or tStack is revIDEPaletteToStackName("menubar"))
+      # Not while another application is in front, though: a floating
+      # window that is no palette would stay in front of that one's.
+      if tStack is revIDEPaletteToStackName("menubar") then
+         put __frameAppActive() into tFloat
+      else
+         put the mode of stack tStack is 4 into tFloat
+      end if
+      get revDockFrameAttach(tFrameId, the windowId of stack tStack, tFloat)
       if it is true then put true into tNew
    end repeat
    if tNew is true then revIDEDockFrameBelow

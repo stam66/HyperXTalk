@@ -49,6 +49,9 @@ private foreign handler ObjC_SetIgnoresMouseEvents(in pWindow as ObjcId, in pIgn
 private foreign handler ObjC_StyleMask(in pWindow as ObjcId) returns CULong \
 	binds to "objc:NSWindow.-styleMask"
 
+private foreign handler ObjC_IsActive(in pApp as ObjcId) returns CBool \
+	binds to "objc:NSApplication.-isActive"
+
 private unsafe handler __Window(in pId as Number) returns optional ObjcId
 	return ObjC_WindowWithNumber(ObjC_NSApp(), pId)
 end handler
@@ -93,6 +96,32 @@ public handler revDockFrameAttach(in pParentId as Number, in pChildId as Number,
 		end if
 	end unsafe
 	return tAttached
+end handler
+
+/*
+Puts a floating window back on the ordinary window level. A window on the
+floating level stays in front of other applications' windows when this one
+is in the background, so the toolbar is taken off it for that time.
+*/
+public handler revDockFrameUnfloat(in pId as Number) returns nothing
+	unsafe
+		variable tWindow as optional ObjcId
+		put __Window(pId) into tWindow
+		if tWindow is nothing then
+			return
+		end if
+		if ObjC_Level(tWindow) is not 0 then
+			ObjC_SetLevel(tWindow, 0)
+		end if
+	end unsafe
+end handler
+
+public handler revDockFrameAppActive() returns Boolean
+	variable tActive as Boolean
+	unsafe
+		put ObjC_IsActive(ObjC_NSApp()) into tActive
+	end unsafe
+	return tActive
 end handler
 
 public handler revDockFrameDetach(in pChildId as Number) returns nothing
